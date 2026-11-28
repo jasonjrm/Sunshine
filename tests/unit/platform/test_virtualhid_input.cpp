@@ -115,6 +115,8 @@ namespace {
      */
     void SetUp() override {
       original_input = config::input;
+      // Keep platf::input() on libvirtualhid even when the libvirtualgamepad driver is installed.
+      config::input.gamepad_driver = config::GAMEPAD_DRIVER_VIRTUALHID;
       context_ = std::make_unique<platf::virtualhid::input_context_t>(lvh::BackendKind::fake);
       client_ = std::make_unique<platf::virtualhid::client_context_t>(*context_);
       const auto *test_info = ::testing::UnitTest::GetInstance()->current_test_info();

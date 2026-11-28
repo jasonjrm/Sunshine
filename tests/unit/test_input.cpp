@@ -110,6 +110,9 @@ namespace {
       config::input.controller = true;
       config::input.mouse = true;
       config::input.gamepad = "xseries";
+      // These tests observe the fake libvirtualhid backend; select it explicitly so an
+      // installed libvirtualgamepad driver (the default backend) does not claim the gamepads.
+      config::input.gamepad_driver = config::GAMEPAD_DRIVER_VIRTUALHID;
 
       auto platform_input = platf::input();
       ASSERT_TRUE(platform_input);
