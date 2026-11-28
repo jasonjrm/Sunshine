@@ -49,6 +49,10 @@ file(GLOB NVPREFS_FILES CONFIGURE_DEPENDS
 CPMAddPackage(NAME vigemclient DOWNLOAD_ONLY YES)
 include_directories(SYSTEM "${vigemclient_SOURCE_DIR}/include")
 
+# libvirtualgamepad (MIT): VHF gamepad driver client
+set(LIBVIRTUALGAMEPAD_DIR "${CMAKE_SOURCE_DIR}/third-party/libvirtualgamepad")
+include_directories(SYSTEM "${LIBVIRTUALGAMEPAD_DIR}/include")
+
 # sunshine icon
 if(NOT DEFINED SUNSHINE_ICON_PATH)
     set(SUNSHINE_ICON_PATH "${CMAKE_SOURCE_DIR}/sunshine.ico")
@@ -69,6 +73,9 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/misc.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/misc.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/input.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/vgamepad_input.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/vgamepad_input.cpp"
+        "${LIBVIRTUALGAMEPAD_DIR}/client/client.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_base.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_vram.cpp"

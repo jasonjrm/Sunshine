@@ -34,6 +34,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/virtualhid_input.h"
+#include "vgamepad_input.h"
 
 namespace platf {
   using namespace std::literals;
@@ -522,7 +523,21 @@ namespace platf {
   struct input_raw_t {
     virtualhid::input_context_t virtualhid;  ///< libvirtualhid input context.
     std::unique_ptr<vigem_t> vigem;  ///< ViGEm fallback context.
+    std::unique_ptr<vgamepad::context_t> vgamepad;  ///< libvirtualgamepad context; when set it owns every gamepad.
   };
+
+  /**
+   * @brief Check whether the configuration selects the libvirtualgamepad driver.
+   *
+   * It is the default: an unset driver option or "all" selects it too.
+   *
+   * @return True when libvirtualgamepad should own gamepads if it is installed.
+   */
+  bool vgamepad_selected() {
+    return config::input.gamepad_driver.empty() ||
+           config::input.gamepad_driver == config::GAMEPAD_DRIVER_ALL ||
+           config::input.gamepad_driver == config::GAMEPAD_DRIVER_VGAMEPAD;
+  }
 
   /**
    * @brief Check whether the libvirtualhid runtime should receive gamepad allocations.
@@ -560,6 +575,17 @@ namespace platf {
 
   input_t input() {
     input_t result {new input_raw_t {}};
+
+    if (config::input.controller && vgamepad_selected()) {
+      result->vgamepad = vgamepad::context_t::create();
+      if (result->vgamepad) {
+        return result;
+      }
+      if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_VGAMEPAD) {
+        BOOST_LOG(warning) << "libvirtualgamepad is selected but its driver is not installed; gamepads are disabled"sv;
+        return result;
+      }
+    }
 
     if (auto &raw = *result; config::input.controller && !should_use_virtualhid_gamepads(raw) && virtualhid::should_try_vigembus_fallback(config::input.gamepad, false, config::input.gamepad_driver)) {
       if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS) {
@@ -665,6 +691,12 @@ namespace platf {
 
   int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
     auto raw = (input_raw_t *) input.get();
+    if (raw->vgamepad) {
+      return raw->vgamepad->alloc(id, metadata, std::move(feedback_queue));
+    }
+    if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_VGAMEPAD) {
+      return -1;
+    }
     const auto use_virtualhid = should_use_virtualhid_gamepads(*raw);
 
     if (use_virtualhid && virtualhid::alloc_gamepad(raw->virtualhid, id, metadata, feedback_queue) == 0) {
@@ -728,6 +760,9 @@ namespace platf {
 
   int rebind_gamepad(input_t &input, const gamepad_id_t &id, feedback_queue_t feedback_queue) {
     auto raw = (input_raw_t *) input.get();
+    if (raw->vgamepad && raw->vgamepad->has_gamepad(id.globalIndex)) {
+      return raw->vgamepad->rebind(id, std::move(feedback_queue));
+    }
 
     if (virtualhid::has_gamepad(raw->virtualhid, id.globalIndex)) {
       return virtualhid::rebind_gamepad(raw->virtualhid, id, std::move(feedback_queue));
@@ -742,6 +777,10 @@ namespace platf {
 
   void free_gamepad(input_t &input, int nr) {
     auto raw = (input_raw_t *) input.get();
+    if (raw->vgamepad && raw->vgamepad->has_gamepad(nr)) {
+      raw->vgamepad->free(nr);
+      return;
+    }
 
     if (virtualhid::has_gamepad(raw->virtualhid, nr)) {
       virtualhid::free_gamepad(raw->virtualhid, nr);
@@ -1006,6 +1045,10 @@ namespace platf {
    */
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state) {
     auto raw = (input_raw_t *) input.get();
+    if (raw->vgamepad) {
+      raw->vgamepad->update(nr, gamepad_state);
+      return;
+    }
     if (virtualhid::has_gamepad(raw->virtualhid, nr)) {
       virtualhid::gamepad_update(raw->virtualhid, nr, gamepad_state);
       return;
@@ -1184,6 +1227,10 @@ namespace platf {
    */
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     auto raw = (input_raw_t *) input.get();
+    if (raw->vgamepad) {
+      raw->vgamepad->touch(touch);
+      return;
+    }
     if (virtualhid::has_gamepad(raw->virtualhid, touch.id.globalIndex)) {
       virtualhid::gamepad_touch(raw->virtualhid, touch);
       return;
@@ -1218,6 +1265,10 @@ namespace platf {
    */
   void gamepad_motion(input_t &input, const gamepad_motion_t &motion) {
     auto raw = (input_raw_t *) input.get();
+    if (raw->vgamepad) {
+      raw->vgamepad->motion(motion);
+      return;
+    }
     if (virtualhid::has_gamepad(raw->virtualhid, motion.id.globalIndex)) {
       virtualhid::gamepad_motion(raw->virtualhid, motion);
       return;
@@ -1251,6 +1302,10 @@ namespace platf {
    */
   void gamepad_battery(input_t &input, const gamepad_battery_t &battery) {
     auto raw = (input_raw_t *) input.get();
+    if (raw->vgamepad) {
+      raw->vgamepad->battery(battery);
+      return;
+    }
     if (virtualhid::has_gamepad(raw->virtualhid, battery.id.globalIndex)) {
       virtualhid::gamepad_battery(raw->virtualhid, battery);
       return;
@@ -1289,6 +1344,10 @@ namespace platf {
     }
 
     const auto raw = (input_raw_t *) input->get();
+    if (raw->vgamepad) {
+      gps = raw->vgamepad->supported_gamepads();
+      return gps;
+    }
     if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONE) {
       gps.clear();
       return gps;

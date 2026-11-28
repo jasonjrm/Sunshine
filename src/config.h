@@ -44,6 +44,7 @@ namespace config {
   inline constexpr std::string_view GAMEPAD_DRIVER_ALL = "all";  ///< Allow every available Windows virtual gamepad driver.
   inline constexpr std::string_view GAMEPAD_DRIVER_VIRTUALHID = "virtualhid";  ///< Use Virtual HID Broker for gamepads on Windows or macOS.
   inline constexpr std::string_view GAMEPAD_DRIVER_VIGEMBUS = "vigembus";  ///< Allow only ViGEmBus for Windows gamepads.
+  inline constexpr std::string_view GAMEPAD_DRIVER_VGAMEPAD = "vgamepad";  ///< Use only the libvirtualgamepad (VHF) driver for Windows gamepads.
   inline constexpr std::string_view GAMEPAD_DRIVER_NONE = "none";  ///< Disable virtual gamepads on Windows and macOS.
   inline constexpr std::uint32_t GUIDE_COMBO_L2 = 1u << 24;  ///< Internal bit representing a pressed left trigger in a Guide combination.
   inline constexpr std::uint32_t GUIDE_COMBO_R2 = 1u << 25;  ///< Internal bit representing a pressed right trigger in a Guide combination.

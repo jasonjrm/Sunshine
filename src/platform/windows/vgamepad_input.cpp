@@ -1,0 +1,775 @@
+/**
+ * @file src/platform/windows/vgamepad_input.cpp
+ * @brief Definitions for the libvirtualgamepad (VHF) Windows gamepad backend.
+ */
+// platform includes
+#include <Windows.h>
+
+// standard includes
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <tuple>
+
+// lib includes
+#include <libvirtualgamepad/client.h>
+
+// local includes
+#include "src/config.h"
+#include "src/logging.h"
+#include "src/utility.h"
+#include "vgamepad_input.h"
+
+using namespace std::literals;
+
+namespace platf::vgamepad {
+  namespace {
+    /**
+     * @brief Moonlight button bits the driver understands.
+     *
+     * D-pad through Home, the four face buttons, the paddles, the touchpad click
+     * and the misc button. The driver's Steam Controller metadata bits are not
+     * client-settable.
+     */
+    constexpr std::uint32_t supported_button_mask = 0x0007FFu | 0x00F000u | 0x0F0000u | 0x100000u | 0x200000u;
+
+    /**
+     * @brief Sunshine profile names offered by this backend, in web UI order.
+     */
+    constexpr std::array profile_names {"x360"sv, "xone"sv, "xseries"sv, "ds4"sv, "ds5"sv, "switch"sv};
+
+    /**
+     * @brief How many feedback events to drain per slot on each poll.
+     */
+    constexpr int feedback_drain_per_poll = 8;
+
+    /**
+     * @brief Interval between feedback polls.
+     */
+    constexpr auto poll_interval = 4ms;
+
+    /**
+     * @brief Polls (about 5 s) to keep retrying a controller that the driver removed.
+     */
+    constexpr int max_recreate_attempts = 1250;
+
+    /**
+     * @brief Check whether the driver can create a profile.
+     *
+     * @param available Profile mask reported by the driver.
+     * @param profile Profile to check.
+     * @return True when the profile's bit is set.
+     */
+    bool is_available(const lvg::profile_mask_t available, const lvg::profile profile) {
+      return (available & lvg::profile_bit(profile)) != 0;
+    }
+
+    /**
+     * @brief Human-readable profile name for logs.
+     *
+     * @param profile Driver profile.
+     * @return Display name.
+     */
+    std::string_view display_name(const lvg::profile profile) {
+      using enum lvg::profile;
+      switch (profile) {
+        case xbox_one:
+          return "Xbox One controller"sv;
+        case xbox_series:
+          return "Xbox Series controller"sv;
+        case dualshock_4:
+          return "DualShock 4 controller"sv;
+        case dualsense:
+          return "DualSense controller"sv;
+        case switch_pro:
+          return "Nintendo Switch Pro controller"sv;
+        case steam_controller:
+          return "Steam Controller"sv;
+        default:
+          return "controller"sv;
+      }
+    }
+
+    /**
+     * @brief Initialize a protocol request header.
+     *
+     * @tparam T Request type.
+     * @return Request with its header filled and every other field zero.
+     */
+    template<typename T>
+    T make_request() {
+      T request {};
+      request.header.size = sizeof(T);
+      request.header.version = lvg::k_protocol_version;
+      return request;
+    }
+
+    /**
+     * @brief Copy a fixed-size protocol payload out of a feedback event.
+     *
+     * @tparam T Payload type.
+     * @param event Feedback event.
+     * @param payload Destination.
+     * @return False when the event's payload size does not match `T`.
+     */
+    template<typename T>
+    bool read_payload(const lvg::feedback_event &event, T &payload) {
+      if (event.payload_size != sizeof(T) || sizeof(T) > sizeof(event.payload)) {
+        return false;
+      }
+      std::memcpy(&payload, event.payload, sizeof(T));
+      return true;
+    }
+
+    /**
+     * @brief Queue a rumble message when the motor levels changed.
+     *
+     * @param messages Output messages.
+     * @param client_index Client-relative controller index.
+     * @param state Last forwarded values.
+     * @param low Low-frequency motor.
+     * @param high High-frequency motor.
+     */
+    void add_rumble(std::vector<gamepad_feedback_msg_t> &messages, const std::uint16_t client_index, feedback_state_t &state, const std::uint16_t low, const std::uint16_t high) {
+      const auto rumble = std::pair {low, high};
+      if (state.rumble != rumble) {
+        state.rumble = rumble;
+        messages.push_back(gamepad_feedback_msg_t::make_rumble(client_index, low, high));
+      }
+    }
+
+    /**
+     * @brief Queue an RGB LED message when the colour changed.
+     *
+     * @param messages Output messages.
+     * @param client_index Client-relative controller index.
+     * @param state Last forwarded values.
+     * @param rgb New colour.
+     */
+    void add_rgb(std::vector<gamepad_feedback_msg_t> &messages, const std::uint16_t client_index, feedback_state_t &state, const std::array<std::uint8_t, 3> &rgb) {
+      if (state.rgb != rgb) {
+        state.rgb = rgb;
+        messages.push_back(gamepad_feedback_msg_t::make_rgb_led(client_index, rgb[0], rgb[1], rgb[2]));
+      }
+    }
+  }  // namespace
+
+  std::optional<lvg::profile> profile_for_name(const std::string_view name) {
+    if (name == "x360"sv || name == "xseries"sv) {
+      return lvg::profile::xbox_series;
+    }
+    if (name == "xone"sv) {
+      return lvg::profile::xbox_one;
+    }
+    if (name == "ds4"sv) {
+      return lvg::profile::dualshock_4;
+    }
+    if (name == "ds5"sv) {
+      return lvg::profile::dualsense;
+    }
+    if (name == "switch"sv) {
+      return lvg::profile::switch_pro;
+    }
+    return std::nullopt;
+  }
+
+  profile_choice_t select_profile(const std::string_view configured, const gamepad_arrival_t &metadata, const bool motion_as_ds4, const bool touchpad_as_ds4, const lvg::profile_mask_t available) {
+    profile_choice_t choice {lvg::profile::xbox_series, "default"sv};
+
+    if (configured != "auto"sv) {
+      if (const auto profile = profile_for_name(configured)) {
+        choice = {*profile, configured == "x360"sv ? "manual selection; Xbox 360 is emulated as Xbox Series"sv : "manual selection"sv};
+      } else {
+        choice = {lvg::profile::xbox_series, "configured profile is not supported by the driver"sv};
+      }
+    } else if (metadata.type == LI_CTYPE_PS) {
+      choice = {lvg::profile::dualsense, "auto-selected by client-reported type"sv};
+    } else if (metadata.type == LI_CTYPE_NINTENDO) {
+      choice = {lvg::profile::switch_pro, "auto-selected by client-reported type"sv};
+    } else if (metadata.type == LI_CTYPE_STEAM) {
+      choice = {lvg::profile::steam_controller, "auto-selected by client-reported type"sv};
+    } else if (metadata.type == LI_CTYPE_XBOX) {
+      choice = {lvg::profile::xbox_series, "auto-selected by client-reported type"sv};
+    } else if (motion_as_ds4 && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) {
+      choice = {lvg::profile::dualsense, "auto-selected by motion sensor presence"sv};
+    } else if (touchpad_as_ds4 && (metadata.capabilities & LI_CCAP_TOUCHPAD)) {
+      choice = {lvg::profile::dualsense, "auto-selected by touchpad presence"sv};
+    }
+
+    if (!is_available(available, choice.profile)) {
+      return {lvg::profile::xbox_series, "the selected profile is unavailable in the installed driver"sv};
+    }
+    return choice;
+  }
+
+  bool profile_has_motion(const lvg::profile profile) {
+    return profile == lvg::profile::dualshock_4 || profile == lvg::profile::dualsense ||
+           profile == lvg::profile::switch_pro || profile == lvg::profile::steam_controller;
+  }
+
+  bool profile_has_touchpad(const lvg::profile profile) {
+    return profile == lvg::profile::dualshock_4 || profile == lvg::profile::dualsense ||
+           profile == lvg::profile::steam_controller;
+  }
+
+  lvg::input_state_request make_input_state(const std::uint32_t controller_id, const gamepad_state_t &state) {
+    auto request = make_request<lvg::input_state_request>();
+    request.controller_id = controller_id;
+    request.buttons = state.buttonFlags & supported_button_mask;
+    request.left_x = state.lsX;
+    request.left_y = state.lsY;
+    request.right_x = state.rsX;
+    request.right_y = state.rsY;
+    request.left_trigger = state.lt;
+    request.right_trigger = state.rt;
+    return request;
+  }
+
+  std::optional<lvg::touch_event> to_touch_event(const std::uint8_t li_event) {
+    switch (li_event) {
+      case LI_TOUCH_EVENT_DOWN:
+        return lvg::touch_event::down;
+      case LI_TOUCH_EVENT_UP:
+        return lvg::touch_event::up;
+      case LI_TOUCH_EVENT_MOVE:
+        return lvg::touch_event::move;
+      case LI_TOUCH_EVENT_CANCEL:
+        return lvg::touch_event::cancel;
+      case LI_TOUCH_EVENT_CANCEL_ALL:
+        return lvg::touch_event::cancel_all;
+      default:
+        // Hover, hover-leave and button-only have no touchpad equivalent; the
+        // touchpad click itself arrives in the button flags.
+        return std::nullopt;
+    }
+  }
+
+  lvg::battery_state to_battery_state(const std::uint8_t li_state) {
+    switch (li_state) {
+      case LI_BATTERY_STATE_NOT_PRESENT:
+        return lvg::battery_state::not_present;
+      case LI_BATTERY_STATE_DISCHARGING:
+        return lvg::battery_state::discharging;
+      case LI_BATTERY_STATE_CHARGING:
+        return lvg::battery_state::charging;
+      case LI_BATTERY_STATE_NOT_CHARGING:
+        return lvg::battery_state::not_charging;
+      case LI_BATTERY_STATE_FULL:
+        return lvg::battery_state::full;
+      default:
+        return lvg::battery_state::unknown;
+    }
+  }
+
+  std::int32_t to_milli_units(const float value) {
+    if (std::isnan(value)) {
+      return 0;
+    }
+    const auto scaled = static_cast<double>(value) * 1000.0;
+    constexpr double limit = 2147483000.0;
+    return static_cast<std::int32_t>(std::clamp(scaled, -limit, limit));
+  }
+
+  std::uint16_t to_normalized_touch(const float value) {
+    if (!(value > 0.0f)) {  // Also catches NaN.
+      return 0;
+    }
+    if (value >= 1.0f) {
+      return 65535;
+    }
+    return static_cast<std::uint16_t>(value * 65535.0f);
+  }
+
+  std::vector<gamepad_feedback_msg_t> decode_feedback(const lvg::feedback_event &event, const std::uint16_t client_index, feedback_state_t &state) {
+    std::vector<gamepad_feedback_msg_t> messages;
+
+    switch (event.type) {
+      case lvg::feedback_type::playstation_output:
+        {
+          lvg::playstation_output_feedback payload {};
+          if (!read_payload(event, payload)) {
+            break;
+          }
+          add_rumble(messages, client_index, state, payload.low_frequency, payload.high_frequency);
+          if (payload.valid & lvg::ps_output_lightbar_valid) {
+            add_rgb(messages, client_index, state, {payload.red, payload.green, payload.blue});
+          }
+          if ((payload.valid & lvg::ps_output_player_leds_valid) && state.player_leds != payload.player_leds) {
+            state.player_leds = payload.player_leds;
+            messages.push_back(gamepad_feedback_msg_t::make_player_leds(client_index, payload.player_leds, 0));
+          }
+          if (payload.valid & lvg::ps_output_triggers_valid) {
+            std::array<std::uint8_t, 22> programs {};
+            programs[0] = payload.left_trigger.mode;
+            std::memcpy(&programs[1], payload.left_trigger.parameters, 10);
+            programs[11] = payload.right_trigger.mode;
+            std::memcpy(&programs[12], payload.right_trigger.parameters, 10);
+            if (state.trigger_effects != programs) {
+              state.trigger_effects = programs;
+              std::array<std::uint8_t, 10> left {};
+              std::array<std::uint8_t, 10> right {};
+              std::memcpy(left.data(), payload.left_trigger.parameters, left.size());
+              std::memcpy(right.data(), payload.right_trigger.parameters, right.size());
+              // Both triggers travel in one output report, so both are always current.
+              messages.push_back(gamepad_feedback_msg_t::make_adaptive_triggers(
+                client_index,
+                DS_EFFECT_LEFT_TRIGGER | DS_EFFECT_RIGHT_TRIGGER,
+                payload.left_trigger.mode,
+                payload.right_trigger.mode,
+                left,
+                right
+              ));
+            }
+          }
+          break;
+        }
+      case lvg::feedback_type::xbox_rumble:
+        {
+          lvg::xbox_rumble_feedback payload {};
+          if (!read_payload(event, payload)) {
+            break;
+          }
+          add_rumble(messages, client_index, state, payload.low_frequency, payload.high_frequency);
+          const auto triggers = std::pair {payload.left_trigger, payload.right_trigger};
+          if (state.trigger_rumble != triggers) {
+            state.trigger_rumble = triggers;
+            messages.push_back(gamepad_feedback_msg_t::make_rumble_triggers(client_index, payload.left_trigger, payload.right_trigger));
+          }
+          break;
+        }
+      case lvg::feedback_type::generic_rumble_rgb:
+      case lvg::feedback_type::generic_rumble:
+        {
+          lvg::generic_rumble_rgb_feedback payload {};
+          if (!read_payload(event, payload)) {
+            break;
+          }
+          add_rumble(messages, client_index, state, payload.low_frequency, payload.high_frequency);
+          if (event.type == lvg::feedback_type::generic_rumble_rgb) {
+            add_rgb(messages, client_index, state, {payload.red, payload.green, payload.blue});
+          }
+          break;
+        }
+      default:
+        // Steam Controller haptics and settings have no client message in this protocol yet.
+        break;
+    }
+
+    return messages;
+  }
+
+  /**
+   * @brief One driver controller slot.
+   */
+  struct slot_t {
+    bool active = false;  ///< Whether a controller exists in this slot.
+    bool needs_recreate = false;  ///< The driver removed the controller (sleep, PnP) and it must be created again.
+    int recreate_attempts = 0;  ///< Polls spent trying to create it again.
+    bool warned_submit = false;  ///< A submit failure was already logged.
+    lvg::profile profile {};  ///< Driver profile of the controller.
+    std::uint8_t client_relative_index = 0;  ///< Index used for feedback to the client.
+    bool wants_motion = false;  ///< Ask the client for motion samples after (re)creation.
+    feedback_queue_t feedback_queue;  ///< Feedback destination.
+    feedback_state_t feedback;  ///< Last forwarded feedback.
+    std::map<std::uint32_t, std::uint8_t> contact_of_pointer;  ///< Client pointer to touch contact.
+    std::uint8_t free_contacts = 0x3;  ///< Bitmask of free touch contacts 0 and 1.
+    std::optional<lvg::input_state_request> last_input;  ///< Replayed after recreation.
+    std::optional<lvg::battery_state_request> last_battery;  ///< Replayed after recreation.
+
+    /**
+     * @brief Ask the client to start sending accelerometer and gyroscope samples.
+     */
+    void request_motion() const {
+      if (wants_motion && feedback_queue) {
+        feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(client_relative_index, LI_MOTION_TYPE_ACCEL, 100));
+        feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(client_relative_index, LI_MOTION_TYPE_GYRO, 100));
+      }
+    }
+  };
+
+  /**
+   * @brief Driver connection, slots and the feedback thread.
+   */
+  struct context_t::impl_t {
+    lvg::client client;  ///< Driver control handle; owns every slot it created.
+    mutable std::mutex mutex;  ///< Serialises every client call (the client is not thread-safe).
+    std::array<slot_t, MAX_GAMEPADS> slots;  ///< Controller slots by global gamepad index.
+    std::atomic<bool> stopping {false};  ///< Tells the feedback thread to exit.
+    std::thread worker;  ///< Feedback poll and recovery thread.
+
+    /**
+     * @brief Note a driver status from a submit on a slot.
+     *
+     * @param nr Slot.
+     * @param status Win32 status from the driver.
+     * @param what Operation name for the log.
+     */
+    void observe(const int nr, const DWORD status, const std::string_view what) {
+      auto &slot = slots[nr];
+      if (status == ERROR_SUCCESS) {
+        slot.warned_submit = false;
+        return;
+      }
+      if (status == ERROR_DEVICE_REMOVED || status == ERROR_NOT_FOUND) {
+        if (!slot.needs_recreate) {
+          BOOST_LOG(info) << "Virtual gamepad "sv << nr << " was removed by the system; recreating it"sv;
+        }
+        slot.needs_recreate = true;
+        return;
+      }
+      if (!slot.warned_submit) {
+        slot.warned_submit = true;
+        BOOST_LOG(warning) << "Couldn't send gamepad "sv << what << " to the virtual gamepad driver ["sv << util::hex(status).to_string_view() << ']';
+      }
+    }
+
+    /**
+     * @brief Try once to create a removed controller again and replay its state.
+     *
+     * @param nr Slot.
+     */
+    void recreate(const int nr) {
+      auto &slot = slots[nr];
+      std::ignore = client.destroy_controller(static_cast<std::uint32_t>(nr));
+      const auto status = client.create_controller(static_cast<std::uint32_t>(nr), slot.profile);
+      if (status == ERROR_BUSY) {
+        if (++slot.recreate_attempts >= max_recreate_attempts) {
+          BOOST_LOG(error) << "Virtual gamepad "sv << nr << " could not be recreated; the driver stayed busy"sv;
+          slot = {};
+        }
+        return;
+      }
+      if (status != ERROR_SUCCESS) {
+        BOOST_LOG(error) << "Virtual gamepad "sv << nr << " could not be recreated ["sv << util::hex(status).to_string_view() << ']';
+        slot = {};
+        return;
+      }
+
+      slot.needs_recreate = false;
+      slot.recreate_attempts = 0;
+      slot.feedback = {};
+      slot.contact_of_pointer.clear();
+      slot.free_contacts = 0x3;
+      if (slot.last_input) {
+        std::ignore = client.submit_input_state(*slot.last_input);
+      }
+      if (slot.last_battery) {
+        std::ignore = client.submit_battery_state(*slot.last_battery);
+      }
+      slot.request_motion();
+      BOOST_LOG(info) << "Virtual gamepad "sv << nr << " recreated as "sv << display_name(slot.profile);
+    }
+
+    /**
+     * @brief Poll every active slot for feedback and recover removed controllers until stopped.
+     */
+    void run() {
+      while (!stopping.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(poll_interval);
+
+        std::lock_guard lock {mutex};
+        for (int nr = 0; nr < MAX_GAMEPADS; ++nr) {
+          auto &slot = slots[nr];
+          if (!slot.active) {
+            continue;
+          }
+          if (slot.needs_recreate) {
+            recreate(nr);
+            continue;
+          }
+
+          for (int drained = 0; drained < feedback_drain_per_poll; ++drained) {
+            lvg::feedback_event event {};
+            const auto status = client.poll_feedback(static_cast<std::uint32_t>(nr), &event);
+            if (status == ERROR_NO_MORE_ITEMS) {
+              break;
+            }
+            if (status != ERROR_SUCCESS) {
+              observe(nr, status, "feedback poll"sv);
+              break;
+            }
+            if (!slot.feedback_queue) {
+              continue;
+            }
+            for (auto &message : decode_feedback(event, slot.client_relative_index, slot.feedback)) {
+              slot.feedback_queue->raise(std::move(message));
+            }
+          }
+        }
+      }
+    }
+  };
+
+  context_t::context_t(std::unique_ptr<impl_t> impl):
+      impl {std::move(impl)} {
+    this->impl->worker = std::thread {[raw = this->impl.get()]() {
+      raw->run();
+    }};
+  }
+
+  context_t::~context_t() {
+    impl->stopping.store(true, std::memory_order_release);
+    if (impl->worker.joinable()) {
+      impl->worker.join();
+    }
+
+    // Closing the handle releases every slot, but destroying them first keeps removal ordered.
+    std::lock_guard lock {impl->mutex};
+    for (int nr = 0; nr < MAX_GAMEPADS; ++nr) {
+      if (impl->slots[nr].active) {
+        std::ignore = impl->client.destroy_controller(static_cast<std::uint32_t>(nr));
+      }
+    }
+    impl->client.close();
+  }
+
+  std::unique_ptr<context_t> context_t::create() {
+    auto impl = std::make_unique<impl_t>();
+    if (const auto status = impl->client.connect(); status != ERROR_SUCCESS) {
+      BOOST_LOG(info) << "Virtual gamepad driver (libvirtualgamepad) is not available ["sv << util::hex(status).to_string_view() << ']';
+      return nullptr;
+    }
+    if (impl->client.maximum_controllers() < MAX_GAMEPADS) {
+      BOOST_LOG(warning) << "Virtual gamepad driver supports only "sv << impl->client.maximum_controllers() << " controllers"sv;
+    }
+    BOOST_LOG(info) << "Using the libvirtualgamepad driver for virtual gamepads"sv;
+    return std::unique_ptr<context_t> {new context_t {std::move(impl)}};
+  }
+
+  bool context_t::has_gamepad(const int nr) const {
+    if (nr < 0 || nr >= MAX_GAMEPADS) {
+      return false;
+    }
+    std::lock_guard lock {impl->mutex};
+    return impl->slots[nr].active;
+  }
+
+  int context_t::alloc(const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
+    const auto nr = id.globalIndex;
+    if (nr < 0 || nr >= MAX_GAMEPADS || static_cast<std::uint32_t>(nr) >= impl->client.maximum_controllers()) {
+      BOOST_LOG(warning) << "Gamepad "sv << nr << " is beyond the virtual gamepad driver's controller limit"sv;
+      return -1;
+    }
+
+    const auto choice = select_profile(config::input.gamepad, metadata, config::input.motion_as_ds4, config::input.touchpad_as_ds4, impl->client.available_profiles());
+    BOOST_LOG(info) << "Gamepad "sv << nr << " will be "sv << display_name(choice.profile) << " ("sv << choice.reason << ')';
+
+    std::lock_guard lock {impl->mutex};
+    auto &slot = impl->slots[nr];
+    if (slot.active) {
+      std::ignore = impl->client.destroy_controller(static_cast<std::uint32_t>(nr));
+      slot = {};
+    }
+
+    // Creation returns ERROR_BUSY until PnP has removed a previous controller in this slot.
+    auto status = impl->client.create_controller(static_cast<std::uint32_t>(nr), choice.profile);
+    for (int attempt = 0; attempt < 40 && status == ERROR_BUSY; ++attempt) {
+      std::this_thread::sleep_for(25ms);
+      status = impl->client.create_controller(static_cast<std::uint32_t>(nr), choice.profile);
+    }
+    if (status != ERROR_SUCCESS) {
+      BOOST_LOG(error) << "Couldn't create virtual gamepad "sv << nr << " ["sv << util::hex(status).to_string_view() << ']';
+      return -1;
+    }
+
+    slot.active = true;
+    slot.profile = choice.profile;
+    slot.client_relative_index = id.clientRelativeIndex;
+    slot.feedback_queue = std::move(feedback_queue);
+    slot.wants_motion = profile_has_motion(choice.profile) && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO));
+    slot.request_motion();
+
+    if (profile_has_touchpad(choice.profile) && !(metadata.capabilities & LI_CCAP_TOUCHPAD)) {
+      BOOST_LOG(info) << "Gamepad "sv << nr << " has no touchpad on the client; the virtual touchpad stays idle"sv;
+    }
+    if (profile_has_motion(choice.profile) && !slot.wants_motion) {
+      BOOST_LOG(info) << "Gamepad "sv << nr << " has no motion sensors on the client; the virtual sensors stay idle"sv;
+    }
+    return 0;
+  }
+
+  int context_t::rebind(const gamepad_id_t &id, feedback_queue_t feedback_queue) {
+    const auto nr = id.globalIndex;
+    if (nr < 0 || nr >= MAX_GAMEPADS) {
+      return -1;
+    }
+    std::lock_guard lock {impl->mutex};
+    auto &slot = impl->slots[nr];
+    if (!slot.active) {
+      return -1;
+    }
+    slot.client_relative_index = id.clientRelativeIndex;
+    slot.feedback_queue = std::move(feedback_queue);
+    slot.feedback = {};
+    slot.request_motion();
+    return 0;
+  }
+
+  void context_t::free(const int nr) {
+    if (nr < 0 || nr >= MAX_GAMEPADS) {
+      return;
+    }
+    std::lock_guard lock {impl->mutex};
+    auto &slot = impl->slots[nr];
+    if (!slot.active) {
+      return;
+    }
+    if (const auto status = impl->client.destroy_controller(static_cast<std::uint32_t>(nr)); status != ERROR_SUCCESS && status != ERROR_NOT_FOUND) {
+      BOOST_LOG(warning) << "Couldn't remove virtual gamepad "sv << nr << " ["sv << util::hex(status).to_string_view() << ']';
+    }
+    slot = {};
+  }
+
+  void context_t::update(const int nr, const gamepad_state_t &state) {
+    if (nr < 0 || nr >= MAX_GAMEPADS) {
+      return;
+    }
+    std::lock_guard lock {impl->mutex};
+    auto &slot = impl->slots[nr];
+    if (!slot.active) {
+      return;
+    }
+    slot.last_input = make_input_state(static_cast<std::uint32_t>(nr), state);
+    if (slot.needs_recreate) {
+      return;
+    }
+    impl->observe(nr, impl->client.submit_input_state(*slot.last_input), "input"sv);
+  }
+
+  void context_t::touch(const gamepad_touch_t &touch) {
+    const auto nr = touch.id.globalIndex;
+    if (nr < 0 || nr >= MAX_GAMEPADS) {
+      return;
+    }
+    const auto event = to_touch_event(touch.eventType);
+    if (!event) {
+      return;
+    }
+
+    std::lock_guard lock {impl->mutex};
+    auto &slot = impl->slots[nr];
+    if (!slot.active || slot.needs_recreate || !profile_has_touchpad(slot.profile)) {
+      return;
+    }
+
+    auto x = touch.x;
+    std::uint8_t contact = 0;
+    if (*event == lvg::touch_event::cancel_all) {
+      slot.contact_of_pointer.clear();
+      slot.free_contacts = 0x3;
+    } else if (*event == lvg::touch_event::down) {
+      if (const auto existing = slot.contact_of_pointer.find(touch.pointerId); existing != slot.contact_of_pointer.end()) {
+        contact = existing->second;
+      } else if (slot.profile == lvg::profile::steam_controller) {
+        // One client surface covers both Steam Controller pads: the left half is the left pad.
+        contact = x >= 0.5f ? 1 : 0;
+        slot.contact_of_pointer[touch.pointerId] = contact;
+      } else if (slot.free_contacts & 0x1) {
+        contact = 0;
+        slot.free_contacts &= ~0x1;
+        slot.contact_of_pointer[touch.pointerId] = contact;
+      } else if (slot.free_contacts & 0x2) {
+        contact = 1;
+        slot.free_contacts &= ~0x2;
+        slot.contact_of_pointer[touch.pointerId] = contact;
+      } else {
+        return;  // Both contacts are down already.
+      }
+    } else {
+      const auto existing = slot.contact_of_pointer.find(touch.pointerId);
+      if (existing == slot.contact_of_pointer.end()) {
+        return;  // A move or release for a pointer that never went down.
+      }
+      contact = existing->second;
+      if (*event == lvg::touch_event::up || *event == lvg::touch_event::cancel) {
+        slot.free_contacts |= static_cast<std::uint8_t>(1u << contact);
+        slot.contact_of_pointer.erase(existing);
+      }
+    }
+
+    if (slot.profile == lvg::profile::steam_controller) {
+      x = std::clamp(contact ? (x - 0.5f) * 2.0f : x * 2.0f, 0.0f, 1.0f);
+    }
+
+    auto request = make_request<lvg::touch_state_request>();
+    request.controller_id = static_cast<std::uint32_t>(nr);
+    request.contact_index = contact;
+    request.event_type = static_cast<std::uint8_t>(*event);
+    request.x = to_normalized_touch(x);
+    request.y = to_normalized_touch(touch.y);
+    request.pressure = to_normalized_touch(touch.pressure);
+    impl->observe(nr, impl->client.submit_touch_state(request), "touch"sv);
+  }
+
+  void context_t::motion(const gamepad_motion_t &motion) {
+    const auto nr = motion.id.globalIndex;
+    if (nr < 0 || nr >= MAX_GAMEPADS) {
+      return;
+    }
+
+    lvg::motion_kind kind;
+    if (motion.motionType == LI_MOTION_TYPE_ACCEL) {
+      kind = lvg::motion_kind::accelerometer;
+    } else if (motion.motionType == LI_MOTION_TYPE_GYRO) {
+      kind = lvg::motion_kind::gyroscope;
+    } else {
+      return;
+    }
+
+    std::lock_guard lock {impl->mutex};
+    auto &slot = impl->slots[nr];
+    if (!slot.active || slot.needs_recreate || !profile_has_motion(slot.profile)) {
+      return;
+    }
+
+    auto request = make_request<lvg::motion_state_request>();
+    request.controller_id = static_cast<std::uint32_t>(nr);
+    request.motion_type = static_cast<std::uint8_t>(kind);
+    request.x_milli = to_milli_units(motion.x);
+    request.y_milli = to_milli_units(motion.y);
+    request.z_milli = to_milli_units(motion.z);
+    impl->observe(nr, impl->client.submit_motion_state(request), "motion"sv);
+  }
+
+  void context_t::battery(const gamepad_battery_t &battery) {
+    const auto nr = battery.id.globalIndex;
+    if (nr < 0 || nr >= MAX_GAMEPADS) {
+      return;
+    }
+
+    std::lock_guard lock {impl->mutex};
+    auto &slot = impl->slots[nr];
+    if (!slot.active || !profile_has_motion(slot.profile)) {
+      return;
+    }
+
+    auto request = make_request<lvg::battery_state_request>();
+    request.controller_id = static_cast<std::uint32_t>(nr);
+    request.percent = battery.percentage == LI_BATTERY_PERCENTAGE_UNKNOWN ? 0xFFu : std::min<std::uint8_t>(battery.percentage, 100);
+    request.flags = static_cast<std::uint8_t>(to_battery_state(battery.state));
+    slot.last_battery = request;
+    if (slot.needs_recreate) {
+      return;
+    }
+    impl->observe(nr, impl->client.submit_battery_state(request), "battery"sv);
+  }
+
+  std::vector<supported_gamepad_t> context_t::supported_gamepads() const {
+    const auto available = impl->client.available_profiles();
+    std::vector<supported_gamepad_t> gamepads {
+      supported_gamepad_t {"auto", true, ""},
+      supported_gamepad_t {"generic", false, "gamepads.vgamepad-profile-unavailable"},
+    };
+    for (const auto name : profile_names) {
+      const auto profile = profile_for_name(name);
+      const auto enabled = profile && is_available(available, *profile);
+      gamepads.emplace_back(std::string {name}, enabled, enabled ? "" : "gamepads.vgamepad-profile-unavailable");
+    }
+    return gamepads;
+  }
+}  // namespace platf::vgamepad

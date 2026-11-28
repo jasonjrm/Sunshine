@@ -151,6 +151,7 @@ watch(
       <select id="gamepad_driver" class="form-select" v-model="gamepadDriverSelection" required>
         <option v-if="platform === 'windows'" value="" disabled>{{ $t('config.gamepad_driver_select') }}</option>
         <option v-if="platform === 'windows'" value="all">{{ $t('config.gamepad_driver_all') }}</option>
+        <option v-if="platform === 'windows'" value="vgamepad">{{ $t('config.gamepad_driver_vgamepad') }}</option>
         <option value="virtualhid">{{ $t('config.gamepad_driver_virtualhid') }}</option>
         <option v-if="platform === 'windows'" value="vigembus">{{ $t('config.gamepad_driver_vigembus') }}</option>
         <option value="none">{{ $t('config.gamepad_driver_none') }}</option>
