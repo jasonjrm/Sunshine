@@ -61,6 +61,7 @@
   #include <tray.h>
 
   // local includes
+  #include "config.h"
   #include "display_device.h"
   #include "logging.h"
   #include "platform/common.h"
