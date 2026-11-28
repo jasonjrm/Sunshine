@@ -10,3 +10,6 @@
 	path = third-party/lizardbyte-common
 	url = https://github.com/LizardByte/lizardbyte-common.git
 	branch = master
+[submodule "third-party/libvirtualgamepad"]
+	path = third-party/libvirtualgamepad
+	url = https://github.com/Nonary/libvirtualgamepad.git
