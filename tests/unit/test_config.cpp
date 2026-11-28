@@ -251,12 +251,19 @@ TEST_F(ConfigPersistenceTest, AcceptsAllGamepadProfilesAcrossRepeatedConfigurati
   ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
   config::stream.file_apps = apps_file.string();
 
-  constexpr std::array profiles {"generic"sv, "x360"sv, "xone"sv, "xseries"sv, "ds4"sv, "ds5"sv, "switch"sv};
+  constexpr std::array profiles {"x360"sv, "xone"sv, "xseries"sv, "ds4"sv, "ds5"sv, "switch"sv};
   for (const auto profile : profiles) {
     config::input.gamepad = "auto";
     config::apply_config_for_test(std::string {"gamepad = "} + std::string {profile} + "\n");
     EXPECT_EQ(config::input.gamepad, profile);
   }
+
+#ifdef _WIN32
+  // libvirtualgamepad cannot create a generic gamepad, so the option keeps its previous value.
+  config::input.gamepad = "auto";
+  config::apply_config_for_test("gamepad = generic\n");
+  EXPECT_EQ(config::input.gamepad, "auto");
+#endif
 }
 
 TEST_F(ConfigPersistenceTest, AppliesAndRejectsGuideButtonCombinations) {
