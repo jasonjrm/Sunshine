@@ -108,6 +108,11 @@ namespace system_tray {
       static std::jthread worker;
       return worker;
     }
+
+    /**
+     * @brief True on the tray worker thread, which can never join itself.
+     */
+    thread_local bool on_tray_worker_thread = false;
   }  // namespace
 
   void tray_open_ui_cb([[maybe_unused]] struct tray_menu *item) {
@@ -469,10 +474,16 @@ namespace system_tray {
       }
     }
 
+    // Quit from the tray menu runs the signal handler on the tray thread itself. It must not wait on
+    // join_mutex: main() may already hold it while joining this thread.
+    if (on_tray_worker_thread) {
+      return 0;
+    }
+
     // The signal handler and main() can both end the tray; only one of them may join the worker.
     static std::mutex join_mutex;
     const std::scoped_lock join_lock(join_mutex);
-    if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) {
+    if (worker.joinable()) {
       worker.join();
     }
     return 0;
@@ -575,6 +586,7 @@ namespace system_tray {
    */
   static void tray_thread_worker(const std::stop_token stop_token) {
     platf::set_thread_name("system_tray");
+    on_tray_worker_thread = true;
     BOOST_LOG(info) << "System tray thread started"sv;
 
     // Initialize the tray in this thread
