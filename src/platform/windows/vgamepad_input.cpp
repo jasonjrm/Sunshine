@@ -666,7 +666,9 @@ namespace platf::vgamepad {
         slot.warned_submit = false;
         return;
       }
-      if (status == ERROR_DEVICE_REMOVED || status == ERROR_NOT_FOUND || is_dead_handle(status)) {
+      // Per controller (removed by the system, slot not ready or stopping): recreate it. A dead control device
+      // also lands here, and recreate() reconnects for that.
+      if (status == ERROR_DEVICE_REMOVED || status == ERROR_NOT_FOUND || status == ERROR_NOT_READY || is_dead_handle(status)) {
         if (!slot.needs_recreate) {
           BOOST_LOG(info) << "Virtual gamepad "sv << nr << " was removed by the system; recreating it"sv;
         }
