@@ -1143,10 +1143,12 @@ namespace platf {
       }
       if (FAILED(status) && status != DXGI_ERROR_NOT_FOUND) {
         BOOST_LOG(error) << "Failed to enumerate DXGI outputs [0x"sv << util::hex(status).to_string_view() << ']';
+        return {};
       }
     }
     if (FAILED(status) && status != DXGI_ERROR_NOT_FOUND) {
       BOOST_LOG(error) << "Failed to enumerate DXGI adapters [0x"sv << util::hex(status).to_string_view() << ']';
+      return {};
     }
 
     return display_names;
