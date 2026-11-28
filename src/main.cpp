@@ -451,7 +451,7 @@ int main(int argc, char *argv[]) {
   reed_solomon_init();
   auto input_deinit_guard = input::init();
 
-  if (config::input.controller && input::probe_gamepads()) {
+  if (config::input.controller && config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE && input::probe_gamepads()) {
     BOOST_LOG(warning) << "No gamepad input is available"sv;
   }
 

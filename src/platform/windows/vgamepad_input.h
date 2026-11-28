@@ -295,14 +295,6 @@ namespace platf::vgamepad {
     context_t &operator=(const context_t &) = delete;
 
     /**
-     * @brief Check whether a gamepad slot is in use.
-     *
-     * @param nr Global gamepad index.
-     * @return True when this backend owns the gamepad.
-     */
-    bool has_gamepad(int nr) const;
-
-    /**
      * @brief Create a virtual gamepad for a client controller.
      *
      * @param id Global and client-relative indexes.

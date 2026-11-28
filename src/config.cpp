@@ -2004,7 +2004,14 @@ namespace config {
       input.key_repeat_delay = std::chrono::milliseconds {to};
     }
 
+    if (const auto driver = vars.find("gamepad_driver"); driver != vars.end() && driver->second != GAMEPAD_DRIVER_VGAMEPAD && driver->second != GAMEPAD_DRIVER_NONE) {
+      // Upgrades from upstream carry all/virtualhid/vigembus, which this build doesn't have.
+      BOOST_LOG(info) << "gamepad_driver '"sv << driver->second << "' is not available in this build; using "sv << input.gamepad_driver;
+    }
     string_restricted_f(vars, "gamepad_driver", input.gamepad_driver, {GAMEPAD_DRIVER_VGAMEPAD, GAMEPAD_DRIVER_NONE});
+    if (const auto gamepad = vars.find("gamepad"); gamepad != vars.end() && !std::ranges::contains(get_supported_gamepad_options(), std::string_view {gamepad->second})) {
+      BOOST_LOG(info) << "gamepad '"sv << gamepad->second << "' is not available in this build; using "sv << input.gamepad;
+    }
     string_restricted_f(vars, "gamepad"s, input.gamepad, get_supported_gamepad_options());
     bool_f(vars, "ds4_back_as_touchpad_click", input.ds4_back_as_touchpad_click);
     bool_f(vars, "motion_as_ds4", input.motion_as_ds4);

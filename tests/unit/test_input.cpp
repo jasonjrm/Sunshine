@@ -584,6 +584,8 @@ namespace {
     std::map<std::uint32_t, lvg::profile> controllers;  ///< Live controllers by slot.
     std::map<std::uint32_t, lvg::input_state_request> inputs;  ///< Last input report by slot.
     std::map<std::uint32_t, std::deque<lvg::feedback_event>> feedback;  ///< Pending feedback events by slot.
+    std::vector<lvg::touch_state_request> touches;  ///< Every touch report, in order.
+    int busy_creates = 0;  ///< Create calls left that report ERROR_BUSY, as while PnP removes a device.
 
     /**
      * @brief Number of live controllers.
@@ -655,6 +657,10 @@ namespace {
 
     DWORD create_controller(const std::uint32_t controller_id, const lvg::profile profile) override {
       std::lock_guard lock {state->mutex};
+      if (state->busy_creates > 0) {
+        --state->busy_creates;
+        return ERROR_BUSY;
+      }
       state->controllers[controller_id] = profile;
       return ERROR_SUCCESS;
     }
@@ -675,7 +681,9 @@ namespace {
       return ERROR_SUCCESS;
     }
 
-    DWORD submit_touch_state(const lvg::touch_state_request & /*input*/) override {
+    DWORD submit_touch_state(const lvg::touch_state_request &input) override {
+      std::lock_guard lock {state->mutex};
+      state->touches.push_back(input);
       return ERROR_SUCCESS;
     }
 
@@ -950,5 +958,62 @@ TEST_F(InputVgamepadSessionTest, CreatesTheProfileTheClientReports) {
   std::lock_guard lock {driver().mutex};
   EXPECT_EQ(driver().controllers.at(static_cast<std::uint32_t>(ps)), lvg::profile::dualsense);
   EXPECT_EQ(driver().controllers.at(static_cast<std::uint32_t>(nintendo)), lvg::profile::switch_pro);
+}
+
+TEST_F(InputVgamepadSessionTest, FinishesABusyCreationOnTheWorkerInsteadOfBlockingInput) {
+  {
+    std::lock_guard lock {driver().mutex};
+    driver().busy_creates = 3;
+  }
+  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "busy-slot");
+  const auto started = std::chrono::steady_clock::now();
+  const auto id = input::testing::alloc_gamepad(stream_input, 0, {LI_CTYPE_XBOX, 0, 0});
+  ASSERT_GE(id, 0);
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds {100});
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {2};
+  while (driver().controller_count() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds {5});
+  }
+  EXPECT_EQ(driver().controller_count(), 1u);
+}
+
+TEST_F(InputVgamepadSessionTest, LetsOnlyTheFirstFingerDriveASteamControllerPad) {
+  config::input.gamepad = "auto";
+  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "steam-touch");
+  const auto id = input::testing::alloc_gamepad(stream_input, 0, {LI_CTYPE_STEAM, LI_CCAP_TOUCHPAD, 0});
+  ASSERT_GE(id, 0);
+
+  const auto touch = [&](std::uint8_t event, std::uint32_t pointer, float x) {
+    platf::gamepad_touch(input::testing::platform_input(), {{id, 0}, event, pointer, x, 0.5F, 1.0F});
+  };
+  touch(LI_TOUCH_EVENT_DOWN, 1, 0.10F);  // left pad down
+  touch(LI_TOUCH_EVENT_DOWN, 2, 0.20F);  // second finger on the left pad: held, not driving
+  touch(LI_TOUCH_EVENT_MOVE, 2, 0.30F);
+  touch(LI_TOUCH_EVENT_MOVE, 1, 0.15F);
+  touch(LI_TOUCH_EVENT_UP, 1, 0.15F);  // pad stays down; finger 2 takes over
+  touch(LI_TOUCH_EVENT_MOVE, 2, 0.35F);
+  touch(LI_TOUCH_EVENT_UP, 2, 0.35F);
+
+  std::lock_guard lock {driver().mutex};
+  const auto &touches = driver().touches;
+  ASSERT_EQ(touches.size(), 4u);
+  EXPECT_EQ(touches[0].event_type, static_cast<std::uint8_t>(lvg::touch_event::down));
+  EXPECT_EQ(touches[1].event_type, static_cast<std::uint8_t>(lvg::touch_event::move));
+  EXPECT_EQ(touches[1].x, platf::vgamepad::to_normalized_touch(0.30F));
+  EXPECT_EQ(touches[2].event_type, static_cast<std::uint8_t>(lvg::touch_event::move));
+  EXPECT_EQ(touches[2].x, platf::vgamepad::to_normalized_touch(0.70F));
+  EXPECT_EQ(touches[3].event_type, static_cast<std::uint8_t>(lvg::touch_event::up));
+  for (const auto &report : touches) {
+    EXPECT_EQ(report.contact_index, 0);
+  }
+}
+
+TEST_F(InputVgamepadSessionTest, ReportsTheDriverAvailableWhileItsExclusiveConnectionIsOpen) {
+  // The fixture's backend holds the connection; a second probe must not be needed.
+  platf::vgamepad::testing::set_driver_factory([]() -> std::unique_ptr<platf::vgamepad::driver_t> {
+    return nullptr;
+  });
+  EXPECT_TRUE(platf::vgamepad::driver_available());
 }
 #endif
