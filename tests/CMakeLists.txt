@@ -106,6 +106,10 @@ endif()
 file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS
         ${CMAKE_SOURCE_DIR}/tests/*.h
         ${CMAKE_SOURCE_DIR}/tests/*.cpp)
+if(WIN32)
+    # libvirtualhid is not part of the Windows build
+    list(FILTER TEST_SOURCES EXCLUDE REGEX ".*/test_virtualhid_[^/]*\\.cpp$")
+endif()
 if(SUNSHINE_ENABLE_TRAY AND (WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set(SUNSHINE_TRAY_TEST_ICON_SOURCE_DIR
             "${CMAKE_SOURCE_DIR}/src_assets/common/assets/web/public/images")
@@ -118,7 +122,7 @@ if(SUNSHINE_ENABLE_TRAY AND (WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux
             "${SUNSHINE_TRAY_TEST_ICON_DESTINATION_DIR}/logo-sunshine.svg"
             COPYONLY)
 
-    if(WIN32 OR APPLE)
+    if(APPLE)
         configure_file(
                 "${libvirtualhid_SOURCE_DIR}/libvirtualhid.svg"
                 "${SUNSHINE_TRAY_TEST_ICON_DESTINATION_DIR}/logo-libvirtualhid.svg"

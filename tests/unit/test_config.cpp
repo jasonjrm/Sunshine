@@ -63,6 +63,7 @@ TEST(ConfigParsingTest, DuplicateKeysPreserveFirstValueAfterIgnoredEmptyEntry) {
 
 TEST(ConfigDefaultsTest, UsesAutomaticGamepadSelection) {
   EXPECT_EQ(config::input.gamepad, "auto");
+  EXPECT_EQ(config::input.gamepad_driver, config::GAMEPAD_DRIVER_VGAMEPAD);
   EXPECT_EQ(config::input.guide_button_combo, 0);
 }
 
@@ -143,7 +144,7 @@ namespace {
       config_file_ = std::filesystem::temp_directory_path() / "sunshine_test_config_persistence.conf";  // NOSONAR(cpp:S5443): safe for tests
       std::filesystem::remove(config_file_);
       config::sunshine.config_file = config_file_.string();
-      config::input.gamepad_driver.clear();
+      config::input.gamepad_driver = config::GAMEPAD_DRIVER_VGAMEPAD;
     }
 
     /**
@@ -182,37 +183,67 @@ namespace {
 TEST_F(ConfigPersistenceTest, AppendsMissingOptionWithoutReplacingExistingText) {
   ASSERT_EQ(file_handler::write_file(config_file().string().c_str(), "# retained comment"), 0);
 
-  EXPECT_TRUE(config::persist_config_option_if_missing("gamepad_driver", "all"));
+  EXPECT_TRUE(config::persist_config_option_if_missing("gamepad_driver", "vgamepad"));
   EXPECT_EQ(
     file_handler::read_file(config_file().string().c_str()),
-    "# retained comment\ngamepad_driver = all\n"
+    "# retained comment\ngamepad_driver = vgamepad\n"
   );
 
-  EXPECT_FALSE(config::persist_config_option_if_missing("gamepad_driver", "virtualhid"));
+  EXPECT_FALSE(config::persist_config_option_if_missing("gamepad_driver", "none"));
   EXPECT_EQ(
     file_handler::read_file(config_file().string().c_str()),
-    "# retained comment\ngamepad_driver = all\n"
+    "# retained comment\ngamepad_driver = vgamepad\n"
   );
 }
 
 TEST_F(ConfigPersistenceTest, DoesNotReplaceAnExistingOption) {
-  ASSERT_EQ(file_handler::write_file(config_file().string().c_str(), "gamepad_driver = vigembus\n"), 0);
+  ASSERT_EQ(file_handler::write_file(config_file().string().c_str(), "gamepad_driver = none\n"), 0);
 
-  EXPECT_FALSE(config::persist_config_option_if_missing("gamepad_driver", "all"));
-  EXPECT_EQ(file_handler::read_file(config_file().string().c_str()), "gamepad_driver = vigembus\n");
+  EXPECT_FALSE(config::persist_config_option_if_missing("gamepad_driver", "vgamepad"));
+  EXPECT_EQ(file_handler::read_file(config_file().string().c_str()), "gamepad_driver = none\n");
 }
 
-TEST_F(ConfigPersistenceTest, SelectsAllDriversOnlyForLicensedUsersWithoutAPreference) {
-  EXPECT_FALSE(config::select_all_gamepad_drivers_if_licensed(false));
-  EXPECT_TRUE(config::input.gamepad_driver.empty());
-  EXPECT_TRUE(file_handler::read_file(config_file().string().c_str()).empty());
+TEST_F(ConfigPersistenceTest, AcceptsOnlyVgamepadAndNoneGamepadDrivers) {
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
 
-  EXPECT_TRUE(config::select_all_gamepad_drivers_if_licensed(true));
-  EXPECT_EQ(config::input.gamepad_driver, config::GAMEPAD_DRIVER_ALL);
-  EXPECT_EQ(file_handler::read_file(config_file().string().c_str()), "gamepad_driver = all\n");
+  config::apply_config_for_test("gamepad_driver = none\n");
+  EXPECT_EQ(config::input.gamepad_driver, config::GAMEPAD_DRIVER_NONE);
 
-  EXPECT_FALSE(config::select_all_gamepad_drivers_if_licensed(true));
-  EXPECT_EQ(file_handler::read_file(config_file().string().c_str()), "gamepad_driver = all\n");
+  config::apply_config_for_test("gamepad_driver = vgamepad\n");
+  EXPECT_EQ(config::input.gamepad_driver, config::GAMEPAD_DRIVER_VGAMEPAD);
+
+  constexpr std::array rejected {"all"sv, "virtualhid"sv, "vigembus"sv, "unknown"sv};
+  for (const auto driver : rejected) {
+    config::input.gamepad_driver = config::GAMEPAD_DRIVER_NONE;
+    config::apply_config_for_test(std::format("gamepad_driver = {}\n", driver));
+    EXPECT_EQ(config::input.gamepad_driver, config::GAMEPAD_DRIVER_NONE) << driver;
+  }
+}
+
+TEST_F(ConfigPersistenceTest, KeepsVgamepadDriverWhenGamepadDriverIsUnsetOrEmpty) {
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+
+  config::apply_config_for_test("gamepad = auto\n");
+  EXPECT_EQ(config::input.gamepad_driver, config::GAMEPAD_DRIVER_VGAMEPAD);
+
+  config::apply_config_for_test("gamepad_driver =\n");
+  EXPECT_EQ(config::input.gamepad_driver, config::GAMEPAD_DRIVER_VGAMEPAD);
+}
+
+TEST_F(ConfigPersistenceTest, KeepsExtendedGamepadProfilesForEveryDriver) {
+  const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+
+  config::apply_config_for_test("gamepad_driver = vgamepad\ngamepad = xseries\n");
+  EXPECT_EQ(config::input.gamepad, "xseries");
+
+  config::apply_config_for_test("gamepad_driver = none\ngamepad = ds5\n");
+  EXPECT_EQ(config::input.gamepad, "ds5");
 }
 
 TEST_F(ConfigPersistenceTest, AcceptsAllGamepadProfilesAcrossRepeatedConfigurationChanges) {

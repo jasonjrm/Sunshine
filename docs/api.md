@@ -97,5 +97,3 @@ curl -u user:pass -H "X-CSRF-Token: your_token_here" \
 ## POST /api/restart
 @copydoc confighttp::restart()
 
-## GET /api/virtual-input/status
-@copydoc confighttp::getVirtualInputStatus()

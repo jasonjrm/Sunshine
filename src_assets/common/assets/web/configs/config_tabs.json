@@ -16,12 +16,11 @@
     "nameKey": "config.category_input",
     "options": {
       "controller": "enabled",
-      "gamepad_driver": "",
+      "gamepad_driver": "vgamepad",
       "gamepad": "auto",
       "ds4_back_as_touchpad_click": "enabled",
       "motion_as_ds4": "enabled",
       "touchpad_as_ds4": "enabled",
-      "virtualhid_randomize_mac": "enabled",
       "back_button_timeout": -1,
       "guide_button_combo": "",
       "keyboard": "enabled",

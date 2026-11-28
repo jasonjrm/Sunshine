@@ -67,16 +67,19 @@ elseif(UNIX)
     endif()
 endif()
 
-# libvirtualhid
-CPMGetPackage(libvirtualhid)
-list(APPEND SUNSHINE_EXTERNAL_LIBRARIES libvirtualhid::libvirtualhid)
-list(APPEND PLATFORM_TARGET_FILES
-        "${CMAKE_SOURCE_DIR}/src/platform/virtualhid_input.h"
-        "${CMAKE_SOURCE_DIR}/src/platform/virtualhid_input.cpp")
+# libvirtualhid: Linux and macOS input only. Windows input is SendInput, the synthetic pointer API and the
+# libvirtualgamepad driver (src/platform/windows).
+if(NOT WIN32)
+    CPMGetPackage(libvirtualhid)
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES libvirtualhid::libvirtualhid)
+    list(APPEND PLATFORM_TARGET_FILES
+            "${CMAKE_SOURCE_DIR}/src/platform/virtualhid_input.h"
+            "${CMAKE_SOURCE_DIR}/src/platform/virtualhid_input.cpp")
 
-# build libevdev before the libvirtualhid target when using the ExternalProject fallback
-if(EXTERNAL_PROJECT_LIBEVDEV_USED AND TARGET libvirtualhid)
-    add_dependencies(libvirtualhid libevdev)
+    # build libevdev before the libvirtualhid target when using the ExternalProject fallback
+    if(EXTERNAL_PROJECT_LIBEVDEV_USED AND TARGET libvirtualhid)
+        add_dependencies(libvirtualhid libevdev)
+    endif()
 endif()
 
 set(NVENC_PUBLIC_SOURCES

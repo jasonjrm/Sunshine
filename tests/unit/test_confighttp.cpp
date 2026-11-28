@@ -118,14 +118,6 @@ protected:
   void SetUp() override {
     BaseTest::SetUp();
     nvhttp::expire_pair_sessions(std::chrono::steady_clock::time_point::max());
-    confighttp::set_virtual_input_license_status_provider_for_testing([]() {
-      lvh::LicenseStatus license;
-      license.service_available = true;
-      license.state = lvh::LicenseState::licensed;
-      license.active_devices = 2;
-      license.message = "Test license status";
-      return lvh::LicenseResult {lvh::OperationStatus::success(), std::move(license)};
-    });
     confighttp::set_permission_statuses_for_testing(nlohmann::json::array({
       {{"id", "screen_recording"}, {"status", "denied"}, {"required", true}, {"verifiable", true}},
       {{"id", "notifications"}, {"status", "granted"}, {"required", false}, {"verifiable", true}},
@@ -335,9 +327,6 @@ protected:
       confighttp::browseDirectory(response, request);
     };
 
-    server->resource["^/virtual-input-status-test$"]["GET"] = confighttp::getVirtualInputStatus;
-    server->resource["^/virtual-input-license-test$"]["GET"] = confighttp::getVirtualInputLicense;
-    server->resource["^/virtual-input-license-test$"]["POST"] = confighttp::updateVirtualInputLicense;
     server->resource["^/permissions-test$"]["GET"] = confighttp::getPermissions;
     server->resource["^/permissions-test$"]["POST"] = confighttp::requestPermission;
     server->resource["^/pairing-test$"]["DELETE"] = confighttp::cancelPairing;
@@ -378,7 +367,6 @@ protected:
     if (server_thread.joinable()) {
       server_thread.join();
     }
-    confighttp::reset_virtual_input_license_status_provider_for_testing();
     confighttp::reset_permission_statuses_for_testing();
     confighttp::reset_portal_token_path_provider_for_testing();
 
@@ -513,31 +501,12 @@ namespace {
   };
 
   /**
-   * @brief Invalid virtual-input license request and expected error.
-   */
-  struct invalid_license_request_t {
-    const char *name;  ///< Stable parameter name.
-    const char *body;  ///< Invalid request body.
-    const char *expected_error;  ///< Expected response error.
-  };
-
-  /**
    * @brief Return the stable name for an endpoint request parameter.
    *
    * @param param_info Parameter information supplied by GoogleTest.
    * @return Stable test suffix.
    */
   std::string endpoint_request_name(const testing::TestParamInfo<endpoint_request_t> &param_info) {
-    return param_info.param.name;
-  }
-
-  /**
-   * @brief Return the stable name for an invalid license request parameter.
-   *
-   * @param param_info Parameter information supplied by GoogleTest.
-   * @return Stable test suffix.
-   */
-  std::string invalid_license_request_name(const testing::TestParamInfo<invalid_license_request_t> &param_info) {
     return param_info.param.name;
   }
 }  // namespace
@@ -551,11 +520,6 @@ class AuthenticatedConfigHttpEndpointTest: public ConfigHttpTest, public testing
  * @brief Parameterized fixture for endpoints protected from cross-origin requests.
  */
 class CsrfProtectedConfigHttpEndpointTest: public ConfigHttpTest, public testing::WithParamInterface<endpoint_request_t> {};
-
-/**
- * @brief Parameterized fixture for invalid virtual-input license requests.
- */
-class InvalidVirtualInputLicenseRequestTest: public ConfigHttpTest, public testing::WithParamInterface<invalid_license_request_t> {};
 
 TEST_P(AuthenticatedConfigHttpEndpointTest, RejectsUnauthenticatedRequest) {
   const auto &request = GetParam();
@@ -572,10 +536,7 @@ INSTANTIATE_TEST_SUITE_P(
     endpoint_request_t {"CsrfToken", "GET", "/csrf-token-test", ""},
     endpoint_request_t {"BrowseDirectory", "GET", "/browse-test", ""},
     endpoint_request_t {"PairingList", "GET", "/pairing-test", ""},
-    endpoint_request_t {"PortalTokenReset", "POST", "/portal-token-reset-test", ""},
-    endpoint_request_t {"VirtualInputStatus", "GET", "/virtual-input-status-test", ""},
-    endpoint_request_t {"VirtualInputLicense", "GET", "/virtual-input-license-test", ""},
-    endpoint_request_t {"VirtualInputLicenseUpdate", "POST", "/virtual-input-license-test", R"({"action":"validate"})"}
+    endpoint_request_t {"PortalTokenReset", "POST", "/portal-token-reset-test", ""}
   ),
   endpoint_request_name
 );
@@ -596,32 +557,9 @@ INSTANTIATE_TEST_SUITE_P(
   CsrfProtectedConfigHttpEndpointTest,
   testing::Values(
     endpoint_request_t {"CsrfValidation", "POST", "/csrf-validate-test", ""},
-    endpoint_request_t {"PortalTokenReset", "POST", "/portal-token-reset-test", ""},
-    endpoint_request_t {"VirtualInputLicenseUpdate", "POST", "/virtual-input-license-test", R"({"action":"validate"})"}
+    endpoint_request_t {"PortalTokenReset", "POST", "/portal-token-reset-test", ""}
   ),
   endpoint_request_name
-);
-
-TEST_P(InvalidVirtualInputLicenseRequestTest, ReturnsExpectedError) {
-  const auto &request = GetParam();
-  SimpleWeb::CaseInsensitiveMultimap headers;
-  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
-  headers.emplace("Origin", std::format("https://localhost:{}", port));
-
-  const auto response = client->request("POST", "/virtual-input-license-test", request.body, headers);
-  ASSERT_EQ(response->status_code, "400 Bad Request");
-  EXPECT_TRUE(response->content.string().contains(request.expected_error));
-}
-
-INSTANTIATE_TEST_SUITE_P(
-  InvalidRequests,
-  InvalidVirtualInputLicenseRequestTest,
-  testing::Values(
-    invalid_license_request_t {"InvalidJson", "not-json", "Invalid license request"},
-    invalid_license_request_t {"UnknownAction", R"({"action":"unknown"})", "Unknown license action"},
-    invalid_license_request_t {"MissingActivationKey", R"({"action":"activate","license_key":""})", "License key is required"}
-  ),
-  invalid_license_request_name
 );
 
 TEST_F(ConfigHttpTest, PairingMutationsRejectUnauthenticatedRestRequests) {
@@ -1657,141 +1595,6 @@ TEST_F(BrowseDirectoryTest, BrowseUnixRootParentEqualsSelf) {
 }
 #endif
 
-// ============================================================
-// Direct unit tests for virtual input driver status helpers
-// ============================================================
-
-// Test: empty minimum driver versions accept any detected version
-TEST(ConfigHttpDriverStatusTest, IsDriverVersionSupported_EmptyMinimum_ReturnsTrue) {
-  ASSERT_TRUE(confighttp::is_driver_version_supported("", ""));
-  ASSERT_TRUE(confighttp::is_driver_version_supported("1.0.0.0", ""));
-}
-
-// Test: equal and newer numeric driver versions are supported
-TEST(ConfigHttpDriverStatusTest, IsDriverVersionSupported_EqualOrNewerVersion_ReturnsTrue) {
-  ASSERT_TRUE(confighttp::is_driver_version_supported("1.17.0.0", "1.17.0.0"));
-  ASSERT_TRUE(confighttp::is_driver_version_supported("1.18.0.0", "1.17.0.0"));
-  ASSERT_TRUE(confighttp::is_driver_version_supported("2.0", "1.17.0.0"));
-}
-
-// Test: older numeric driver versions are unsupported
-TEST(ConfigHttpDriverStatusTest, IsDriverVersionSupported_OlderVersion_ReturnsFalse) {
-  ASSERT_FALSE(confighttp::is_driver_version_supported("1.16.9.9", "1.17.0.0"));
-  ASSERT_FALSE(confighttp::is_driver_version_supported("1.16", "1.17.0.0"));
-}
-
-// Test: invalid driver versions are unsupported when a minimum is required
-TEST(ConfigHttpDriverStatusTest, IsDriverVersionSupported_InvalidVersion_ReturnsFalse) {
-  ASSERT_FALSE(confighttp::is_driver_version_supported("", "1.17.0.0"));
-  ASSERT_FALSE(confighttp::is_driver_version_supported("1.17.beta", "1.17.0.0"));
-  ASSERT_FALSE(confighttp::is_driver_version_supported("1.17.", "1.17.0.0"));
-}
-
-// Test: numeric 0.0.x development versions are identified consistently
-TEST(ConfigHttpDriverStatusTest, IsDriverVersionDevelopment_RecognizesZeroMajorAndMinor) {
-  ASSERT_TRUE(confighttp::is_driver_version_development("0.0.0"));
-  ASSERT_TRUE(confighttp::is_driver_version_development("0.0.0.42"));
-  ASSERT_TRUE(confighttp::is_driver_version_development("0.0.1.0"));
-  ASSERT_FALSE(confighttp::is_driver_version_development("0.0"));
-  ASSERT_FALSE(confighttp::is_driver_version_development("0.1.0"));
-  ASSERT_FALSE(confighttp::is_driver_version_development("development"));
-}
-
-// Test: numeric development versions always bypass the production minimum
-TEST(ConfigHttpDriverStatusTest, IsDriverVersionSupported_DevelopmentVersionBypassesMinimum) {
-  ASSERT_TRUE(confighttp::is_driver_version_supported("0.0.0", "2026.823.352.3"));  // NOSONAR(cpp:S1313): not IP addresses
-  ASSERT_TRUE(confighttp::is_driver_version_supported("0.0.0.42", "2026.823.352.3"));  // NOSONAR(cpp:S1313): not IP addresses
-  ASSERT_TRUE(confighttp::is_driver_version_supported("0.0.1.0", "2026.823.352.3"));  // NOSONAR(cpp:S1313): not IP addresses
-  ASSERT_FALSE(confighttp::is_driver_version_supported("0.0", "2026.823.352.3"));  // NOSONAR(cpp:S1313): not IP addresses
-}
-
-// Test: driver status JSON includes compatibility and supported version metadata
-TEST(ConfigHttpDriverStatusTest, BuildDriverStatus_IncludesExpectedFields) {
-  const auto status = confighttp::build_driver_status(true, "1.17.0.0", "1.17.0.0");  // NOSONAR(cpp:S1313): not an IP address
-
-  ASSERT_TRUE(status["installed"].get<bool>());
-  ASSERT_EQ(status["version"].get<std::string>(), "1.17.0.0");
-  ASSERT_EQ(status["minimum_version"].get<std::string>(), "1.17.0.0");
-  ASSERT_EQ(status["supported_versions"].get<std::string>(), ">= 1.17.0.0");
-  ASSERT_FALSE(status["development_version"].get<bool>());
-  ASSERT_TRUE(status["version_compatible"].get<bool>());
-}
-
-// Test: missing drivers are not compatible even when any version would be accepted
-TEST(ConfigHttpDriverStatusTest, BuildDriverStatus_NotInstalledIsNotCompatible) {
-  const auto status = confighttp::build_driver_status(false, "", "");
-
-  ASSERT_FALSE(status["installed"].get<bool>());
-  ASSERT_EQ(status["supported_versions"].get<std::string>(), "Any");
-  ASSERT_FALSE(status["development_version"].get<bool>());
-  ASSERT_FALSE(status["version_compatible"].get<bool>());
-}
-
-// Test: detected drivers remain installed when their version is too old
-TEST(ConfigHttpDriverStatusTest, BuildDriverStatus_OlderDetectedDriverIsInstalledButIncompatible) {
-  const auto status = confighttp::build_driver_status(true, "2026.820.1844.57", "2026.823.352.3");  // NOSONAR(cpp:S1313): not IP addresses
-
-  ASSERT_TRUE(status["installed"].get<bool>());
-  ASSERT_FALSE(status["development_version"].get<bool>());
-  ASSERT_FALSE(status["version_compatible"].get<bool>());
-}
-
-// Test: development status remains compatible while retaining the production floor metadata
-TEST(ConfigHttpDriverStatusTest, BuildDriverStatus_DevelopmentVersionIsCompatible) {
-  const auto status = confighttp::build_driver_status(true, "0.0.0.42", "2026.823.352.3");  // NOSONAR(cpp:S1313): not IP addresses
-
-  ASSERT_EQ(status["minimum_version"].get<std::string>(), "2026.823.352.3");  // NOSONAR(cpp:S1313): not an IP address
-  ASSERT_EQ(status["supported_versions"].get<std::string>(), ">= 2026.823.352.3");  // NOSONAR(cpp:S1313): not an IP address
-  ASSERT_TRUE(status["development_version"].get<bool>());
-  ASSERT_TRUE(status["version_compatible"].get<bool>());
-}
-
-TEST(ConfigHttpDriverStatusTest, BuildsLiveVirtualInputDriverStatus) {
-  const auto virtualhid = confighttp::get_virtualhid_driver_status();
-  EXPECT_TRUE(virtualhid.contains("installed"));
-  EXPECT_TRUE(virtualhid.contains("version"));
-  EXPECT_TRUE(virtualhid.contains("version_compatible"));
-  EXPECT_TRUE(virtualhid.contains("development_version"));
-  EXPECT_TRUE(virtualhid.contains("backend_name"));
-  EXPECT_TRUE(virtualhid.contains("requires_installed_driver"));
-#ifdef __APPLE__
-  EXPECT_EQ(virtualhid["minimum_version"].get<std::string>(), LIBVIRTUALHID_MACOS_MINIMUM_VERSION);
-  EXPECT_EQ(virtualhid["supported_versions"].get<std::string>(), std::format(">= {}", LIBVIRTUALHID_MACOS_MINIMUM_VERSION));
-  if (std::filesystem::exists("/Applications/VirtualHIDBroker.app/Contents/Info.plist")) {
-    EXPECT_TRUE(virtualhid["installed"].get<bool>());
-    EXPECT_FALSE(virtualhid["version"].get<std::string>().empty());
-  }
-#else
-  EXPECT_EQ(virtualhid["minimum_version"].get<std::string>(), LIBVIRTUALHID_MINIMUM_VERSION);
-  EXPECT_EQ(virtualhid["supported_versions"].get<std::string>(), std::format(">= {}", LIBVIRTUALHID_MINIMUM_VERSION));
-#endif
-
-  const auto vigembus = confighttp::get_vigembus_driver_status();
-  EXPECT_TRUE(vigembus.contains("installed"));
-  EXPECT_TRUE(vigembus.contains("version"));
-  EXPECT_TRUE(vigembus.contains("minimum_version"));
-  EXPECT_TRUE(vigembus.contains("version_compatible"));
-}
-
-TEST(ConfigHttpLicenseStatusTest, ClearsSensitiveRequestString) {
-  std::string sensitive_value = "license-key";
-  confighttp::clear_sensitive_string_for_testing(sensitive_value);
-  EXPECT_TRUE(sensitive_value.empty());
-}
-
-TEST_F(ConfigHttpTest, VirtualInputStatusReturnsBothBackends) {
-  SimpleWeb::CaseInsensitiveMultimap headers;
-  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
-
-  const auto response = client->request("GET", "/virtual-input-status-test", "", headers);
-  ASSERT_EQ(response->status_code, "200 OK");
-  const auto body = nlohmann::json::parse(response->content.string());
-  ASSERT_TRUE(body.contains("virtualhid"));
-  ASSERT_TRUE(body.contains("vigembus"));
-  EXPECT_TRUE(body.at("virtualhid").contains("installed"));
-  EXPECT_TRUE(body.at("vigembus").contains("installed"));
-}
-
 TEST_F(ConfigHttpTest, PermissionsEndpointRequiresAuthenticationAndCsrf) {
   SimpleWeb::CaseInsensitiveMultimap headers;
   headers.emplace("Content-Type", "application/json");
@@ -1827,86 +1630,6 @@ TEST_F(ConfigHttpTest, PermissionsEndpointRejectsMalformedAndUnknownRequests) {
   EXPECT_EQ(client->request("POST", "/permissions-test", "not-json", headers)->status_code, "400 Bad Request");
   EXPECT_EQ(client->request("POST", "/permissions-test", R"({"id":1})", headers)->status_code, "400 Bad Request");
   EXPECT_EQ(client->request("POST", "/permissions-test", R"({"id":"unknown"})", headers)->status_code, "400 Bad Request");
-}
-
-TEST_F(ConfigHttpTest, VirtualInputLicenseReturnsCurrentStatus) {
-  SimpleWeb::CaseInsensitiveMultimap headers;
-  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
-
-  const auto response = client->request("GET", "/virtual-input-license-test", "", headers);
-  ASSERT_EQ(response->status_code, "200 OK");
-  const auto body = nlohmann::json::parse(response->content.string());
-  EXPECT_TRUE(body.at("operation_ok").get<bool>());
-  EXPECT_TRUE(body.at("service_available").get<bool>());
-  EXPECT_EQ(body.at("state").get<std::string>(), "licensed");
-  EXPECT_TRUE(body.at("licensed").get<bool>());
-  EXPECT_EQ(body.at("active_devices").get<unsigned int>(), 2U);
-  EXPECT_EQ(body.at("message").get<std::string>(), "Test license status");
-}
-
-// Test: every public license state maps to a stable Web UI state string
-TEST(ConfigHttpLicenseStatusTest, BuildVirtualHidLicenseStatus_MapsEveryState) {
-  using enum lvh::LicenseState;
-
-  const std::array states {
-    std::pair {unavailable, "unavailable"s},
-    std::pair {unlicensed, "unlicensed"s},
-    std::pair {licensed, "licensed"s},
-    std::pair {expired, "expired"s},
-    std::pair {disabled, "disabled"s},
-    std::pair {invalid, "invalid"s},
-  };
-
-  for (const auto &[state, expected] : states) {
-    lvh::LicenseStatus license;
-    license.state = state;
-    const auto output = confighttp::build_virtualhid_license_status({lvh::OperationStatus::success(), license});
-    EXPECT_EQ(output["state"].get<std::string>(), expected);
-    EXPECT_EQ(output["licensed"].get<bool>(), state == licensed);
-  }
-}
-
-// Test: license status JSON includes all customer-visible metadata without a key field
-TEST(ConfigHttpLicenseStatusTest, BuildVirtualHidLicenseStatus_IncludesExpectedFields) {
-  lvh::LicenseStatus license;
-  license.service_available = true;
-  license.state = lvh::LicenseState::licensed;
-  license.active_devices = 2;
-  license.activation_limit = 5;
-  license.activation_usage = 1;
-  license.plan_name = "Yearly";
-  license.customer_email = "customer@example.com";
-  license.message = "License is active";
-  license.purchase_url = "https://example.com/buy";
-  license.manage_account_url = "https://example.com/manage";
-
-  const auto output = confighttp::build_virtualhid_license_status({lvh::OperationStatus::success(), license});
-  EXPECT_TRUE(output["operation_ok"].get<bool>());
-  EXPECT_TRUE(output["service_available"].get<bool>());
-  EXPECT_EQ(output["active_devices"].get<unsigned int>(), 2U);
-  EXPECT_EQ(output["activation_limit"].get<unsigned int>(), 5U);
-  EXPECT_EQ(output["activation_usage"].get<unsigned int>(), 1U);
-  EXPECT_EQ(output["plan_name"].get<std::string>(), "Yearly");
-  EXPECT_EQ(output["customer_email"].get<std::string>(), "customer@example.com");
-  EXPECT_FALSE(output.contains("expires_at"));
-  EXPECT_EQ(output["message"].get<std::string>(), "License is active");
-  EXPECT_EQ(output["purchase_url"].get<std::string>(), "https://example.com/buy");
-  EXPECT_EQ(output["manage_account_url"].get<std::string>(), "https://example.com/manage");
-  EXPECT_EQ(output["error"].get<std::string>(), "");
-  EXPECT_FALSE(output.contains("license_key"));
-}
-
-// Test: failed license operations preserve the latest status and expose only the safe error message
-TEST(ConfigHttpLicenseStatusTest, BuildVirtualHidLicenseStatus_IncludesOperationFailure) {
-  lvh::LicenseStatus license;
-  license.service_available = true;
-  license.state = lvh::LicenseState::invalid;
-  const auto operation = lvh::OperationStatus::failure(lvh::ErrorCode::license_invalid, "License is invalid");
-
-  const auto output = confighttp::build_virtualhid_license_status({operation, license});
-  EXPECT_FALSE(output["operation_ok"].get<bool>());
-  EXPECT_EQ(output["state"].get<std::string>(), "invalid");
-  EXPECT_EQ(output["error"].get<std::string>(), "License is invalid");
 }
 
 // ============================================================

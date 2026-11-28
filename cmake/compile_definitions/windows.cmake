@@ -45,10 +45,6 @@ file(GLOB NVPREFS_FILES CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/src/platform/windows/nvprefs/*.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/nvprefs/*.h")
 
-# vigem
-CPMAddPackage(NAME vigemclient DOWNLOAD_ONLY YES)
-include_directories(SYSTEM "${vigemclient_SOURCE_DIR}/include")
-
 # libvirtualgamepad (MIT): VHF gamepad driver client
 set(LIBVIRTUALGAMEPAD_DIR "${CMAKE_SOURCE_DIR}/third-party/libvirtualgamepad")
 include_directories(SYSTEM "${LIBVIRTUALGAMEPAD_DIR}/include")
@@ -73,6 +69,7 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/misc.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/misc.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/input.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/keylayout.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/vgamepad_input.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/vgamepad_input.cpp"
         "${LIBVIRTUALGAMEPAD_DIR}/client/client.cpp"
@@ -84,11 +81,6 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/audio.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.h"
-        "${vigemclient_SOURCE_DIR}/src/ViGEmClient.cpp"
-        "${vigemclient_SOURCE_DIR}/include/ViGEm/Client.h"
-        "${vigemclient_SOURCE_DIR}/include/ViGEm/Common.h"
-        "${vigemclient_SOURCE_DIR}/include/ViGEm/Util.h"
-        "${vigemclient_SOURCE_DIR}/include/ViGEm/km/BusShared.h"
         ${NVPREFS_FILES})
 
 set(OPENSSL_LIBRARIES

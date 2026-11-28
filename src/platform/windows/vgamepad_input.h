@@ -41,14 +41,18 @@ namespace platf::vgamepad {
   /**
    * @brief Choose the driver profile for a gamepad.
    *
+   * When the preferred profile is missing from the driver, the closest available one is used
+   * (DualSense and DualShock 4 for each other, Xbox Series and Xbox One for each other), then
+   * Xbox Series, Xbox One, or any profile the driver has.
+   *
    * @param configured Configured `gamepad` option, `auto` for client-reported selection.
    * @param metadata Controller type and capabilities reported by the client.
    * @param motion_as_ds4 Whether an unknown controller with motion sensors becomes a DualSense.
    * @param touchpad_as_ds4 Whether an unknown controller with a touchpad becomes a DualSense.
    * @param available Driver profiles the installed driver can create (`lvg::profile_bit` mask).
-   * @return Profile and the reason it was chosen.
+   * @return Profile and the reason it was chosen; no value when the driver offers no profile at all.
    */
-  profile_choice_t select_profile(std::string_view configured, const gamepad_arrival_t &metadata, bool motion_as_ds4, bool touchpad_as_ds4, lvg::profile_mask_t available);
+  std::optional<profile_choice_t> select_profile(std::string_view configured, const gamepad_arrival_t &metadata, bool motion_as_ds4, bool touchpad_as_ds4, lvg::profile_mask_t available);
 
   /**
    * @brief Check whether a driver profile accepts motion and battery state.
@@ -73,9 +77,11 @@ namespace platf::vgamepad {
    *
    * @param controller_id Driver slot.
    * @param state Client gamepad state.
+   * @param profile Driver profile of the slot.
+   * @param back_as_touchpad_click Also press the touchpad when Back is pressed on a touchpad profile.
    * @return Input request ready to submit.
    */
-  lvg::input_state_request make_input_state(std::uint32_t controller_id, const gamepad_state_t &state);
+  lvg::input_state_request make_input_state(std::uint32_t controller_id, const gamepad_state_t &state, lvg::profile profile, bool back_as_touchpad_click);
 
   /**
    * @brief Translate a Moonlight touch event type to the driver's.
@@ -131,6 +137,30 @@ namespace platf::vgamepad {
    * @return Messages to raise on the gamepad's feedback queue.
    */
   std::vector<gamepad_feedback_msg_t> decode_feedback(const lvg::feedback_event &event, std::uint16_t client_index, feedback_state_t &state);
+
+  /**
+   * @brief Check whether a configured `gamepad` option can expose a touchpad.
+   *
+   * @param configured Configured `gamepad` option.
+   * @return True for `auto` and for profiles with a touchpad.
+   */
+  bool configured_gamepad_has_touchpad(std::string_view configured);
+
+  /**
+   * @brief Gamepad choices for the web UI and option validation.
+   *
+   * @param available Driver profile mask; no value lists every choice as enabled, 0 lists every choice
+   *                  as disabled because the driver is missing.
+   * @return `auto` plus every Sunshine profile name with its availability.
+   */
+  std::vector<supported_gamepad_t> supported_gamepads(std::optional<lvg::profile_mask_t> available);
+
+  /**
+   * @brief Check whether the libvirtualgamepad driver is installed and running.
+   *
+   * @return True when its control device can be opened.
+   */
+  bool driver_available();
 
   /**
    * @brief Owner of the driver connection and every gamepad created through it.

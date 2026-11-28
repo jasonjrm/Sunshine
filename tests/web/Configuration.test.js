@@ -235,7 +235,6 @@ describe('gamepad input configuration', () => {
           motion_as_ds4: 'enabled',
           touchpad_as_ds4: 'enabled',
           ds4_back_as_touchpad_click: 'enabled',
-          virtualhid_randomize_mac: 'enabled',
           keyboard: 'disabled',
           mouse: 'disabled',
         },
@@ -247,15 +246,45 @@ describe('gamepad input configuration', () => {
     })
   }
 
-  it.each(['freebsd', 'linux', 'macos', 'windows'])('offers all profiles and automatic detection on %s', platform => {
-    const wrapper = mountInputs(platform, platform === 'windows' ? 'virtualhid' : '')
+  it.each(['freebsd', 'linux', 'macos'])('offers all profiles and automatic detection on %s', platform => {
+    const wrapper = mountInputs(platform)
 
-    expect(wrapper.find('#gamepad_driver').exists()).toBe(platform === 'windows' || platform === 'macos')
+    expect(wrapper.find('#gamepad_driver').exists()).toBe(platform === 'macos')
     expect(wrapper.get('#gamepad').findAll('option').map(option => option.attributes('value'))).toEqual([
       'auto', 'generic', 'x360', 'xone', 'xseries', 'ds4', 'ds5', 'switch',
     ])
     expect(wrapper.find('#motion_as_ds4').exists()).toBe(true)
     expect(wrapper.find('#touchpad_as_ds4').exists()).toBe(true)
+  })
+
+  it('offers libvirtualgamepad profiles without Generic HID on Windows', () => {
+    const wrapper = mountInputs('windows', 'vgamepad')
+
+    expect(wrapper.get('#gamepad').findAll('option').map(option => option.attributes('value'))).toEqual([
+      'auto', 'x360', 'xone', 'xseries', 'ds4', 'ds5', 'switch',
+    ])
+    expect(wrapper.find('#motion_as_ds4').exists()).toBe(true)
+    expect(wrapper.find('#touchpad_as_ds4').exists()).toBe(true)
+    expect(wrapper.find('#virtualhid_randomize_mac').exists()).toBe(false)
+  })
+
+  it('offers only libvirtualgamepad and None as Windows gamepad backends', () => {
+    const wrapper = mountInputs('windows', 'vgamepad')
+
+    const backend = wrapper.get('#gamepad_driver')
+    expect(backend.findAll('option').map(option => option.attributes('value'))).toEqual(['vgamepad', 'none'])
+    expect(backend.element.value).toBe('vgamepad')
+  })
+
+  it.each(['', 'all', 'virtualhid', 'vigembus'])('shows legacy Windows backend %j as libvirtualgamepad', legacyDriver => {
+    const wrapper = mountInputs('windows', legacyDriver)
+
+    expect(wrapper.get('#gamepad_driver').element.value).toBe('vgamepad')
+  })
+
+  it('defaults the gamepad backend to libvirtualgamepad', () => {
+    const input = configTabs.find(tab => tab.id === 'input')
+    expect(input.options.gamepad_driver).toBe('vgamepad')
   })
 
   it('shows the existing Enable Gamepad Input control on macOS', () => {
@@ -289,19 +318,8 @@ describe('gamepad input configuration', () => {
     expect(wrapper.find('#mouse').exists()).toBe(true)
   })
 
-  it('limits Windows ViGEmBus to Xbox 360 and DualShock 4', async () => {
-    const wrapper = mountInputs('windows', 'virtualhid', 'xone')
-
-    await wrapper.get('#gamepad_driver').setValue('vigembus')
-
-    expect(wrapper.get('#gamepad').findAll('option').map(option => option.attributes('value'))).toEqual([
-      'auto', 'x360', 'ds4',
-    ])
-    expect(wrapper.get('#gamepad').element.value).toBe('auto')
-  })
-
   it('lets users choose and clear a Guide button combination', async () => {
-    const wrapper = mountInputs('windows', 'vigembus', 'x360')
+    const wrapper = mountInputs('windows', 'vgamepad', 'x360')
     const config = wrapper.props().config
     expect(wrapper.findAll('input[id^="guide-button-"]')).toHaveLength(8)
     expect(config.guide_button_combo).toBe('')

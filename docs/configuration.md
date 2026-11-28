@@ -331,42 +331,31 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     <tr>
         <td>Description</td>
         <td colspan="2">
-            Controls which virtual gamepad backend Sunshine may use on Windows and macOS. On Windows, the Web UI and
-            startup notification request a choice while this option is not set. If Sunshine detects an active Virtual
-            HID Broker license on Windows, it automatically sets this option to `all` when it is missing.
-            @warning{ViGEmBus has limited gamepad features, supports only Xbox 360 and DualShock 4 emulation, and has
-            reached end of life. Selecting `vigembus` also suppresses Virtual HID Broker startup notifications.}
-            @note{`all` and `vigembus` apply only to Windows. On macOS, an unset value uses Virtual HID Broker.}
+            Controls the virtual gamepad backend on Windows. Gamepads are created by the libvirtualgamepad driver
+            (DualSense, DualShock 4, Xbox One, Xbox Series, Switch Pro and Steam Controller). The driver must be
+            installed; without it, gamepads are unavailable and keyboard, mouse, touch and pen input still work.
         </td>
     </tr>
     <tr>
         <td>Default</td>
         <td colspan="2">@code{}
-            not set
+            vgamepad
             @endcode</td>
     </tr>
     <tr>
         <td>Example</td>
         <td colspan="2">@code{}
-            gamepad_driver = all
+            gamepad_driver = vgamepad
             @endcode</td>
     </tr>
     <tr>
-        <td rowspan="4">Choices</td>
-        <td>all</td>
-        <td>Windows only: prefer Virtual HID Broker when it is available and licensed, with ViGEmBus as a limited fallback.</td>
-    </tr>
-    <tr>
-        <td>virtualhid</td>
-        <td>Use Virtual HID Broker for gamepads. An active paid license is required; Windows ViGEmBus fallback is disabled.</td>
-    </tr>
-    <tr>
-        <td>vigembus</td>
-        <td>Windows only: use ViGEmBus for gamepads and hide Virtual HID Broker status and licensing details.</td>
+        <td rowspan="2">Choices</td>
+        <td>vgamepad</td>
+        <td>Use the libvirtualgamepad driver for gamepads.</td>
     </tr>
     <tr>
         <td>none</td>
-        <td>Disable virtual gamepads on Windows and macOS without changing keyboard or mouse input. Suppress broker and driver choice notices.</td>
+        <td>Disable virtual gamepads without changing keyboard, mouse, touch or pen input.</td>
     </tr>
 </table>
 
@@ -379,7 +368,7 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
             The type of gamepad to emulate on the host. Automatic selection uses the controller type
             reported by the client. If the type is unknown, Sunshine can select a PlayStation-style
             controller from reported motion or touchpad support; otherwise it uses an Xbox-style controller.
-            @note{When gamepad_driver is `vigembus` on Windows, only auto, x360, and ds4 are available.}
+            @note{Xbox 360 is emulated as an Xbox Series controller; the driver cannot create an Xbox 360 device.}
         </td>
     </tr>
     <tr>
@@ -502,29 +491,6 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
         <td>Example</td>
         <td colspan="2">@code{}
             touchpad_as_ds4 = enabled
-            @endcode</td>
-    </tr>
-</table>
-
-### virtualhid_randomize_mac
-
-<table>
-    <tr>
-        <td>Description</td>
-        <td colspan="2">
-            Randomize the MAC address for PlayStation-style virtual controllers created by libvirtualhid.
-        </td>
-    </tr>
-    <tr>
-        <td>Default</td>
-        <td colspan="2">@code{}
-            enabled
-            @endcode</td>
-    </tr>
-    <tr>
-        <td>Example</td>
-        <td colspan="2">@code{}
-            virtualhid_randomize_mac = enabled
             @endcode</td>
     </tr>
 </table>

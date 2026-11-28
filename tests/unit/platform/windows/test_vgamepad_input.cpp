@@ -8,6 +8,7 @@
 
 #ifdef _WIN32
   // standard includes
+  #include <algorithm>
   #include <cmath>
   #include <cstring>
   #include <limits>
@@ -33,7 +34,7 @@ namespace {
    */
   lvg::profile auto_profile(const std::uint8_t type, const std::uint16_t capabilities = 0, const lvg::profile_mask_t available = all_profiles) {
     const platf::gamepad_arrival_t metadata {type, capabilities, 0};
-    return platf::vgamepad::select_profile("auto", metadata, true, true, available).profile;
+    return platf::vgamepad::select_profile("auto", metadata, true, true, available)->profile;
   }
 
   /**
@@ -79,19 +80,63 @@ TEST(VgamepadProfileTest, AutoSelectsDualSenseForUnknownControllersWithSensors) 
   EXPECT_EQ(auto_profile(LI_CTYPE_UNKNOWN, LI_CCAP_TOUCHPAD), lvg::profile::dualsense);
 
   const platf::gamepad_arrival_t metadata {LI_CTYPE_UNKNOWN, LI_CCAP_GYRO | LI_CCAP_TOUCHPAD, 0};
-  EXPECT_EQ(platf::vgamepad::select_profile("auto", metadata, false, false, all_profiles).profile, lvg::profile::xbox_series);
+  EXPECT_EQ(platf::vgamepad::select_profile("auto", metadata, false, false, all_profiles)->profile, lvg::profile::xbox_series);
 }
 
 TEST(VgamepadProfileTest, ManualSelectionWinsOverClientType) {
   const platf::gamepad_arrival_t metadata {LI_CTYPE_PS, 0, 0};
-  EXPECT_EQ(platf::vgamepad::select_profile("ds4", metadata, true, true, all_profiles).profile, lvg::profile::dualshock_4);
-  EXPECT_EQ(platf::vgamepad::select_profile("x360", metadata, true, true, all_profiles).profile, lvg::profile::xbox_series);
+  EXPECT_EQ(platf::vgamepad::select_profile("ds4", metadata, true, true, all_profiles)->profile, lvg::profile::dualshock_4);
+  EXPECT_EQ(platf::vgamepad::select_profile("x360", metadata, true, true, all_profiles)->profile, lvg::profile::xbox_series);
 }
 
-TEST(VgamepadProfileTest, FallsBackToXboxSeriesWhenTheDriverLacksTheProfile) {
+TEST(VgamepadProfileTest, FallsBackToTheClosestProfileTheDriverOffers) {
+  const auto playstation = lvg::profile_bit(lvg::profile::dualshock_4) | lvg::profile_bit(lvg::profile::xbox_one);
+  EXPECT_EQ(auto_profile(LI_CTYPE_PS, 0, playstation), lvg::profile::dualshock_4);
+  EXPECT_EQ(auto_profile(LI_CTYPE_XBOX, 0, playstation), lvg::profile::xbox_one);
+
   const auto xbox_only = lvg::profile_bit(lvg::profile::xbox_series);
   EXPECT_EQ(auto_profile(LI_CTYPE_PS, 0, xbox_only), lvg::profile::xbox_series);
   EXPECT_EQ(auto_profile(LI_CTYPE_STEAM, 0, xbox_only), lvg::profile::xbox_series);
+
+  const auto switch_only = lvg::profile_bit(lvg::profile::switch_pro);
+  EXPECT_EQ(auto_profile(LI_CTYPE_XBOX, 0, switch_only), lvg::profile::switch_pro);
+}
+
+TEST(VgamepadProfileTest, ReportsNoProfileWhenTheDriverOffersNone) {
+  const platf::gamepad_arrival_t metadata {LI_CTYPE_PS, 0, 0};
+  EXPECT_FALSE(platf::vgamepad::select_profile("auto", metadata, true, true, 0).has_value());
+}
+
+TEST(VgamepadProfileTest, KnowsWhichConfiguredProfilesHaveATouchpad) {
+  using platf::vgamepad::configured_gamepad_has_touchpad;
+  EXPECT_TRUE(configured_gamepad_has_touchpad("auto"));
+  EXPECT_TRUE(configured_gamepad_has_touchpad("ds5"));
+  EXPECT_TRUE(configured_gamepad_has_touchpad("ds4"));
+  EXPECT_FALSE(configured_gamepad_has_touchpad("xseries"));
+  EXPECT_FALSE(configured_gamepad_has_touchpad("x360"));
+  EXPECT_FALSE(configured_gamepad_has_touchpad("switch"));
+  EXPECT_FALSE(configured_gamepad_has_touchpad("generic"));
+}
+
+TEST(VgamepadProfileTest, ListsGamepadChoicesByDriverAvailability) {
+  using platf::vgamepad::supported_gamepads;
+  const auto all = supported_gamepads(std::nullopt);
+  ASSERT_EQ(all.size(), 7u);
+  EXPECT_EQ(all[0].name, "auto");
+  EXPECT_TRUE(std::ranges::all_of(all, [](const auto &gamepad) {
+    return gamepad.is_enabled;
+  }));
+
+  const auto missing = supported_gamepads(0);
+  EXPECT_TRUE(std::ranges::none_of(missing, [](const auto &gamepad) {
+    return gamepad.is_enabled;
+  }));
+  EXPECT_EQ(missing[1].reason_disabled, "gamepads.vgamepad-not-available");
+
+  const auto partial = supported_gamepads(lvg::profile_bit(lvg::profile::dualsense));
+  for (const auto &gamepad : partial) {
+    EXPECT_EQ(gamepad.is_enabled, gamepad.name == "auto" || gamepad.name == "ds5") << gamepad.name;
+  }
 }
 
 TEST(VgamepadProfileTest, ReportsMotionAndTouchpadSupport) {
@@ -115,7 +160,7 @@ TEST(VgamepadInputTest, CopiesAxesAndKeepsOnlyDriverButtons) {
     100,
     -100,
   };
-  const auto request = platf::vgamepad::make_input_state(3, state);
+  const auto request = platf::vgamepad::make_input_state(3, state, lvg::profile::xbox_series, false);
   EXPECT_EQ(request.header.size, sizeof(request));
   EXPECT_EQ(request.header.version, lvg::k_protocol_version);
   EXPECT_EQ(request.controller_id, 3u);
@@ -126,6 +171,14 @@ TEST(VgamepadInputTest, CopiesAxesAndKeepsOnlyDriverButtons) {
   EXPECT_EQ(request.left_y, 32767);
   EXPECT_EQ(request.right_x, 100);
   EXPECT_EQ(request.right_y, -100);
+}
+
+TEST(VgamepadInputTest, PressesTheTouchpadWithBackOnlyWhenConfiguredForTouchpadProfiles) {
+  const platf::gamepad_state_t back {platf::BACK, 0, 0, 0, 0, 0, 0};
+  using platf::vgamepad::make_input_state;
+  EXPECT_EQ(make_input_state(0, back, lvg::profile::dualsense, true).buttons, platf::BACK | platf::TOUCHPAD_BUTTON);
+  EXPECT_EQ(make_input_state(0, back, lvg::profile::dualsense, false).buttons, platf::BACK);
+  EXPECT_EQ(make_input_state(0, back, lvg::profile::xbox_series, true).buttons, platf::BACK);
 }
 
 TEST(VgamepadInputTest, TranslatesTouchEvents) {

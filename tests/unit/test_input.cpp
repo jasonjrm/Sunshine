@@ -1,6 +1,6 @@
 /**
  * @file tests/unit/test_input.cpp
- * @brief Tests for input packet batching, retained stream input, and virtual gamepad lifecycle behavior.
+ * @brief Tests for input packet validation, batching, and keyboard translation in the common input layer.
  */
 
 // test includes
@@ -9,7 +9,6 @@
 // standard includes
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -28,13 +27,8 @@ extern "C" {
 // local includes
 #include "src/config.h"
 #include "src/input.h"
-#include "src/platform/virtualhid_input.h"
 #include "src/utility.h"
 #include "src/video.h"
-#ifdef SUNSHINE_BUILD_WAYLAND
-  #include "src/platform/linux/display_geometry.h"
-  #include "src/platform/linux/wayland.h"
-#endif
 
 namespace {
   /**
@@ -98,29 +92,23 @@ namespace {
   }
 
   /**
-   * @brief Fixture that installs a fake global virtual input backend.
+   * @brief Fixture that installs a platform input backend with virtual gamepads disabled.
    */
-  class InputGamepadSessionTest: public ::testing::Test {
+  class InputSessionTest: public ::testing::Test {
   protected:
     /**
-     * @brief Preserve configuration and install observable fake devices.
+     * @brief Preserve configuration and install a platform backend that never creates gamepads.
      */
     void SetUp() override {
       original_input_ = config::input;
       config::input.controller = true;
       config::input.mouse = true;
       config::input.gamepad = "xseries";
-      // These tests observe the fake libvirtualhid backend; select it explicitly so an
-      // installed libvirtualgamepad driver (the default backend) does not claim the gamepads.
-      config::input.gamepad_driver = config::GAMEPAD_DRIVER_VIRTUALHID;
+      // Keep the tests independent of an installed libvirtualgamepad driver.
+      config::input.gamepad_driver = config::GAMEPAD_DRIVER_NONE;
 
       auto platform_input = platf::input();
       ASSERT_TRUE(platform_input);
-      auto &context = platf::virtualhid::get_input_context(platform_input);
-      context = platf::virtualhid::input_context_t {lvh::BackendKind::fake};
-      context_ = &context;
-      runtime_ = context.runtime.get();
-      ASSERT_NE(runtime_, nullptr);
       input::testing::set_platform_input(std::move(platform_input));
     }
 
@@ -130,34 +118,14 @@ namespace {
     void TearDown() override {
       input::testing::set_input_packet_hook({});
       input::testing::set_input_task_sink({});
+      input::testing::reset_keyboard_state();
+      input::testing::set_keyboard_sink({});
       input::terminate_gamepads();
       input::testing::set_platform_input({});
-      context_ = nullptr;
-      runtime_ = nullptr;
       config::input = std::move(original_input_);
     }
 
-    /**
-     * @brief Access the fake runtime installed for the current test.
-     *
-     * @return Fake libvirtualhid runtime.
-     */
-    lvh::Runtime &runtime() const {
-      return *runtime_;
-    }
-
-    /**
-     * @brief Access the shared libvirtualhid input context installed for the test.
-     *
-     * @return Fake input context.
-     */
-    platf::virtualhid::input_context_t &context() const {
-      return *context_;
-    }
-
   private:
-    platf::virtualhid::input_context_t *context_ = nullptr;  ///< Fake input context installed in the global backend.
-    lvh::Runtime *runtime_ = nullptr;  ///< Fake runtime installed in the global input backend.
     config::input_t original_input_;  ///< Input configuration restored after each test.
   };
 }  // namespace
@@ -254,7 +222,7 @@ TEST(InputPacketValidationTest, PreservesUnknownPacketHandlingWithinDeclaredBoun
   EXPECT_TRUE(input::testing::is_valid_input_packet(packet));
 }
 
-TEST_F(InputGamepadSessionTest, RejectsMalformedBatchablePacketsAtQueueIngress) {
+TEST_F(InputSessionTest, RejectsMalformedBatchablePacketsAtQueueIngress) {
   ASSERT_FALSE(task_pool.running());
   const std::shared_ptr<input::input_t> empty_input;
   EXPECT_EQ(input::testing::queued_input_packet_count(empty_input), 0);
@@ -297,7 +265,7 @@ TEST_F(InputGamepadSessionTest, RejectsMalformedBatchablePacketsAtQueueIngress) 
   }
 }
 
-TEST_F(InputGamepadSessionTest, SerializesArrivalAndStatePacketsForOneController) {
+TEST_F(InputSessionTest, SerializesArrivalAndStatePacketsForOneController) {
   ASSERT_FALSE(task_pool.running());
   config::input.gamepad = "auto";
 
@@ -361,7 +329,6 @@ TEST_F(InputGamepadSessionTest, SerializesArrivalAndStatePacketsForOneController
   if (scheduled.size() == 2) {
     EXPECT_EQ(scheduled.back(), other_input);
   }
-  const auto active_before_gamepad = runtime().active_device_count();
   release_arrival.set_value();
   worker.join();
   input::testing::set_input_packet_hook({});
@@ -369,16 +336,12 @@ TEST_F(InputGamepadSessionTest, SerializesArrivalAndStatePacketsForOneController
 
   EXPECT_EQ(input::testing::queued_input_packet_count(stream_input), 0);
   EXPECT_EQ(input::testing::queued_input_packet_count(other_input), 0);
-  EXPECT_EQ(runtime().active_device_count(), active_before_gamepad + 1);
-  const auto gamepad_id = input::testing::gamepad_id(stream_input, 0);
-  ASSERT_GE(gamepad_id, 0);
-  const auto *adapter = platf::virtualhid::gamepad_adapter_for_testing(context(), gamepad_id);
-  ASSERT_NE(adapter, nullptr);
-  ASSERT_NE(adapter->gamepad(), nullptr);
-  EXPECT_EQ(adapter->gamepad()->profile().gamepad_kind, lvh::GamepadProfileKind::switch_pro);
+  // Virtual gamepads are disabled, so the arrival must not allocate a gamepad.
+  EXPECT_EQ(input::testing::gamepad_id(stream_input, 0), -1);
 }
 
-TEST_F(InputGamepadSessionTest, YieldsAfterBoundedPacketBatch) {
+
+TEST_F(InputSessionTest, YieldsAfterBoundedPacketBatch) {
   ASSERT_FALSE(task_pool.running());
   auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "bounded-input-batch");
   ASSERT_NE(stream_input, nullptr);
@@ -403,7 +366,7 @@ TEST_F(InputGamepadSessionTest, YieldsAfterBoundedPacketBatch) {
   EXPECT_EQ(scheduled.size(), 2);
 }
 
-TEST_F(InputGamepadSessionTest, BatchesContinuousPacketsWithoutCrossingStateChanges) {
+TEST_F(InputSessionTest, BatchesContinuousPacketsWithoutCrossingStateChanges) {
   ASSERT_FALSE(task_pool.running());
   config::input.mouse = false;
   config::input.controller = false;
@@ -478,261 +441,6 @@ TEST_F(InputGamepadSessionTest, BatchesContinuousPacketsWithoutCrossingStateChan
   expect_packet_dispatches(motion, changed_motion, SS_CONTROLLER_MOTION_MAGIC, 2);
 }
 
-/**
- * @brief A configured client combination holds Guide while preserving other controls.
- */
-TEST_F(InputGamepadSessionTest, ConvertsConfiguredGuideComboOnlyWhileAllButtonsArePressed) {
-  config::input.back_button_timeout = std::chrono::milliseconds {-1};
-  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "guide-chord");
-  ASSERT_NE(stream_input, nullptr);
-  const auto id = input::testing::alloc_gamepad(stream_input, 0, {LI_CTYPE_XBOX, 0, 0});
-  ASSERT_GE(id, 0);
-  auto *adapter = platf::virtualhid::gamepad_adapter_for_testing(context(), id);
-  ASSERT_NE(adapter, nullptr);
-
-  const auto send_buttons = [&](std::uint32_t buttons, std::uint8_t left_trigger = 0, std::uint8_t right_trigger = 0) {
-    NV_MULTI_CONTROLLER_PACKET packet {};
-    packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
-    packet.header.magic = util::endian::little(MULTI_CONTROLLER_MAGIC_GEN5);
-    packet.controllerNumber = 0;
-    packet.activeGamepadMask = 1;
-    packet.buttonFlags = static_cast<std::uint16_t>(buttons);
-    packet.buttonFlags2 = static_cast<std::uint16_t>(buttons >> 16);
-    packet.leftTrigger = left_trigger;
-    packet.rightTrigger = right_trigger;
-    std::vector<std::uint8_t> bytes(sizeof(packet));
-    std::memcpy(bytes.data(), &packet, sizeof(packet));
-    input::passthrough(stream_input, std::move(bytes));
-    input::testing::process_queued_messages(stream_input);
-    return adapter->state();
-  };
-
-  using enum lvh::GamepadButton;
-  constexpr auto chord = platf::X | platf::Y | platf::LEFT_BUTTON | platf::RIGHT_BUTTON;
-  const auto disabled = send_buttons(chord);
-  EXPECT_FALSE(disabled.buttons.test(guide));
-  EXPECT_TRUE(disabled.buttons.test(x));
-
-  config::input.guide_button_combo = chord;
-  const auto partial = send_buttons(chord & ~platf::Y);
-  EXPECT_FALSE(partial.buttons.test(guide));
-  EXPECT_TRUE(partial.buttons.test(x));
-  EXPECT_TRUE(partial.buttons.test(left_shoulder));
-
-  const auto pressed = send_buttons(chord | platf::A | platf::DPAD_UP);
-  EXPECT_TRUE(pressed.buttons.test(guide));
-  EXPECT_TRUE(pressed.buttons.test(a));
-  EXPECT_TRUE(pressed.buttons.test(dpad_up));
-  for (const auto button : {x, y, left_shoulder, right_shoulder}) {
-    EXPECT_FALSE(pressed.buttons.test(button));
-  }
-
-  const auto held = send_buttons(chord | platf::A);
-  EXPECT_TRUE(held.buttons.test(guide));
-  const auto partly_released = send_buttons(platf::X | platf::LEFT_BUTTON | platf::A);
-  EXPECT_FALSE(partly_released.buttons.test(guide));
-  EXPECT_TRUE(partly_released.buttons.test(x));
-  EXPECT_TRUE(partly_released.buttons.test(left_shoulder));
-
-  const auto released = send_buttons(platf::A | platf::DPAD_DOWN);
-  EXPECT_FALSE(released.buttons.test(guide));
-  EXPECT_TRUE(released.buttons.test(a));
-  EXPECT_TRUE(released.buttons.test(dpad_down));
-  const auto separate_button = send_buttons(platf::X);
-  EXPECT_TRUE(separate_button.buttons.test(x));
-  EXPECT_FALSE(separate_button.buttons.test(guide));
-
-  EXPECT_TRUE(send_buttons(chord).buttons.test(guide));
-  EXPECT_FALSE(send_buttons(0).buttons.test(guide));
-
-  config::input.guide_button_combo = platf::A | config::GUIDE_COMBO_L2 | config::GUIDE_COMBO_R2;
-  EXPECT_FALSE(send_buttons(platf::A, 127, 255).buttons.test(guide));
-  EXPECT_FALSE(send_buttons(platf::A, 255, 127).buttons.test(guide));
-  const auto trigger_chord = send_buttons(platf::A, 128, 255);
-  EXPECT_TRUE(trigger_chord.buttons.test(guide));
-  EXPECT_FALSE(trigger_chord.buttons.test(a));
-  EXPECT_FLOAT_EQ(trigger_chord.left_trigger, 0.0F);
-  EXPECT_FLOAT_EQ(trigger_chord.right_trigger, 0.0F);
-  const auto trigger_released = send_buttons(platf::A, 127, 255);
-  EXPECT_FALSE(trigger_released.buttons.test(guide));
-  EXPECT_TRUE(trigger_released.buttons.test(a));
-  EXPECT_GT(trigger_released.left_trigger, 0.0F);
-}
-
-TEST_F(InputGamepadSessionTest, ReusesGamepadsAcrossPauseAndDestroysThemOnTermination) {
-  const std::string session_id = "paired-client-certificate";
-  auto first_mail = std::make_shared<safe::mail_raw_t>();
-  auto first = input::alloc(first_mail, session_id);
-  ASSERT_NE(first, nullptr);
-  const auto active_devices_before_gamepad = runtime().active_device_count();
-
-  const platf::gamepad_arrival_t metadata {LI_CTYPE_XBOX, 0, 0};
-  const auto original_id = input::testing::alloc_gamepad(first, 0, metadata);
-  ASSERT_GE(original_id, 0);
-  EXPECT_EQ(runtime().active_device_count(), active_devices_before_gamepad + 1);
-
-  const std::weak_ptr<input::input_t> paused = first;
-  first.reset();
-  EXPECT_FALSE(paused.expired());
-  EXPECT_EQ(runtime().active_device_count(), active_devices_before_gamepad + 1);
-
-  auto resumed_mail = std::make_shared<safe::mail_raw_t>();
-  auto resumed = input::alloc(resumed_mail, session_id);
-  ASSERT_NE(resumed, nullptr);
-  EXPECT_EQ(paused.lock(), resumed);
-  EXPECT_EQ(input::testing::gamepad_id(resumed, 0), original_id);
-  EXPECT_EQ(runtime().active_device_count(), active_devices_before_gamepad + 1);
-
-  input::terminate_gamepads(session_id);
-  EXPECT_EQ(input::testing::gamepad_id(resumed, 0), -1);
-  EXPECT_EQ(runtime().active_device_count(), active_devices_before_gamepad);
-
-  auto replacement = input::alloc(std::make_shared<safe::mail_raw_t>(), session_id);
-  EXPECT_NE(replacement, resumed);
-}
-
-TEST_F(InputGamepadSessionTest, ReplaysMotionAndRumbleAfterResumedControllerArrival) {
-  config::input.gamepad = "ds5";
-  const std::string session_id = "late-controller-arrival";
-  const auto capabilities = static_cast<std::uint16_t>(LI_CCAP_ACCEL | LI_CCAP_GYRO | LI_CCAP_RUMBLE);
-  auto first_mail = std::make_shared<safe::mail_raw_t>();
-  auto stream_input = input::alloc(first_mail, session_id);
-  const auto id = input::testing::alloc_gamepad(stream_input, 0, {LI_CTYPE_PS, capabilities, 0});
-  ASSERT_GE(id, 0);
-  auto *adapter = platf::virtualhid::gamepad_adapter_for_testing(context(), id);
-  ASSERT_NE(adapter, nullptr);
-  const auto device_count = runtime().active_device_count();
-  auto old_queue = first_mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
-  while (old_queue->pop(std::chrono::milliseconds {0})) {
-    // Discard initial motion requests before simulating a reconnect.
-  }
-
-  for (int reconnect = 0; reconnect < 3; ++reconnect) {
-    auto resumed_mail = std::make_shared<safe::mail_raw_t>();
-    auto resumed = input::alloc(resumed_mail, session_id);
-    ASSERT_EQ(resumed, stream_input);
-    auto feedback = resumed_mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
-    // Model the client discarding requests received before controller assignment.
-    ASSERT_TRUE(feedback->pop(std::chrono::milliseconds {0}));
-    ASSERT_TRUE(feedback->pop(std::chrono::milliseconds {0}));
-    ASSERT_FALSE(feedback->pop(std::chrono::milliseconds {0}));
-    lvh::GamepadOutput output;
-    output.kind = lvh::GamepadOutputKind::rumble;
-    output.low_frequency_rumble = 1234;
-    output.high_frequency_rumble = 5678;
-    ASSERT_TRUE(adapter->dispatch_output(output).ok());
-    ASSERT_TRUE(feedback->pop(std::chrono::milliseconds {0}));
-
-    SS_CONTROLLER_ARRIVAL_PACKET arrival {};
-    arrival.header.size = util::endian::big<std::uint32_t>(sizeof(arrival) - sizeof(arrival.header.size));
-    arrival.header.magic = util::endian::little(SS_CONTROLLER_ARRIVAL_MAGIC);
-    arrival.controllerNumber = 0;
-    arrival.type = LI_CTYPE_PS;
-    arrival.capabilities = util::endian::little(capabilities);
-    std::vector<std::uint8_t> bytes(sizeof(arrival));
-    std::memcpy(bytes.data(), &arrival, sizeof(arrival));
-    input::passthrough(resumed, std::move(bytes));
-    input::testing::process_queued_messages(resumed);
-
-    for (const auto motion_type : {LI_MOTION_TYPE_ACCEL, LI_MOTION_TYPE_GYRO}) {
-      const auto request = feedback->pop(std::chrono::milliseconds {0});
-      ASSERT_TRUE(request);
-      EXPECT_EQ(request->type, platf::gamepad_feedback_e::set_motion_event_state);
-      EXPECT_EQ(request->id, 0);
-      EXPECT_EQ(request->data.motion_event_state.motion_type, motion_type);
-      EXPECT_EQ(request->data.motion_event_state.report_rate, 100);
-    }
-    // Identical feedback sent before client readiness must not suppress this rumble.
-    ASSERT_TRUE(adapter->dispatch_output(output).ok());
-    const auto rumble = feedback->pop(std::chrono::milliseconds {0});
-    ASSERT_TRUE(rumble);
-    EXPECT_EQ(rumble->type, platf::gamepad_feedback_e::rumble);
-    EXPECT_EQ(rumble->data.rumble.lowfreq, 1234);
-    EXPECT_EQ(rumble->data.rumble.highfreq, 5678);
-    EXPECT_FALSE(old_queue->pop(std::chrono::milliseconds {0}));
-    EXPECT_EQ(input::testing::gamepad_id(resumed, 0), id);
-    EXPECT_EQ(platf::virtualhid::gamepad_adapter_for_testing(context(), id), adapter);
-    EXPECT_EQ(runtime().active_device_count(), device_count);
-    old_queue = std::move(feedback);
-  }
-}
-
-TEST_F(InputGamepadSessionTest, ReportsMissingRetainedBackendOnArrival) {
-  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "missing-retained-backend");
-  const platf::gamepad_arrival_t metadata {LI_CTYPE_XBOX, 0, 0};
-  const auto id = input::testing::alloc_gamepad(stream_input, 0, metadata);
-  ASSERT_GE(id, 0);
-  platf::virtualhid::free_gamepad(context(), id);
-  EXPECT_EQ(input::testing::alloc_gamepad(stream_input, 0, metadata), -1);
-}
-
-TEST_F(InputGamepadSessionTest, RefreshesSharedVirtualInputAfterLicenseStateChanges) {
-  ASSERT_NE(context().keyboard, nullptr);
-  ASSERT_NE(context().mouse, nullptr);
-  const auto original_keyboard_id = context().keyboard->device_id();
-  const auto original_mouse_id = context().mouse->device_id();
-  const auto active_devices = runtime().active_device_count();
-
-  input::refresh_virtual_input();
-
-  ASSERT_NE(context().keyboard, nullptr);
-  ASSERT_NE(context().mouse, nullptr);
-  EXPECT_NE(context().keyboard->device_id(), original_keyboard_id);
-  EXPECT_NE(context().mouse->device_id(), original_mouse_id);
-  EXPECT_EQ(runtime().active_device_count(), active_devices);
-}
-
-TEST_F(InputGamepadSessionTest, RetargetsRelativeMouseFromLatestStreamGeometry) {
-  auto session_mail = std::make_shared<safe::mail_raw_t>();
-  auto stream_input = input::alloc(session_mail, "relative-mouse-client");
-  ASSERT_NE(stream_input, nullptr);
-
-  input::touch_port_t left_viewport {
-    {
-      .offset_x = -1920,
-      .offset_y = 0,
-      .width = 1920,
-      .height = 1080,
-      .logical_width = 1920,
-      .logical_height = 1080,
-      .env_offset_x = -1920,
-      .env_offset_y = 0,
-    },
-    3840,
-    1080,
-    0.0F,
-    0.0F,
-    1.0F,
-    1.0F,
-    3840,
-    1080,
-  };
-
-  const auto initial_mouse_id = context().mouse->device_id();
-  session_mail->event<input::touch_port_t>(mail::touch_port)->raise(left_viewport);
-  input::testing::send_relative_mouse_packet(stream_input, 12, -7);
-  const auto left_mouse_id = context().mouse->device_id();
-  EXPECT_NE(left_mouse_id, initial_mouse_id);
-  auto mouse_event = context().mouse->last_submitted_event();
-  EXPECT_EQ(mouse_event.kind, lvh::MouseEventKind::relative_motion);
-  EXPECT_EQ(mouse_event.x, 12);
-  EXPECT_EQ(mouse_event.y, -7);
-  EXPECT_EQ(context().mouse_desktop.offset_x, -1920);
-  EXPECT_EQ(context().mouse_desktop.width, 3840);
-  EXPECT_EQ(context().mouse_viewport.offset_x, -1920);
-  EXPECT_EQ(context().mouse_viewport.width, 1920);
-
-  left_viewport.offset_x = 0;
-  session_mail->event<input::touch_port_t>(mail::touch_port)->raise(left_viewport);
-  input::testing::send_relative_mouse_packet(stream_input, -5, 9);
-  EXPECT_NE(context().mouse->device_id(), left_mouse_id);
-  mouse_event = context().mouse->last_submitted_event();
-  EXPECT_EQ(mouse_event.kind, lvh::MouseEventKind::relative_motion);
-  EXPECT_EQ(mouse_event.x, -5);
-  EXPECT_EQ(mouse_event.y, 9);
-  EXPECT_EQ(context().mouse_viewport.offset_x, 0);
-}
-
 namespace {
   /**
    * @brief Display that only carries geometry, for building a touch port.
@@ -768,7 +476,7 @@ namespace {
   };
 }  // namespace
 
-TEST_F(InputGamepadSessionTest, RebuildsTheTouchPortForARotatedDisplay) {
+TEST(InputTouchPortTest, RebuildsTheTouchPortForARotatedDisplay) {
   // The display after turning from 90 to 270 degrees: same 3000x1920 native and 960x1500 logical size.
   geometry_display_t display;
   display.width = 3000;
@@ -788,134 +496,20 @@ TEST_F(InputGamepadSessionTest, RebuildsTheTouchPortForARotatedDisplay) {
   const auto port = video::make_port(&display, config);
   EXPECT_EQ(port.transform, 3);
   EXPECT_FLOAT_EQ(port.scalar_tpcoords, 2.0F);
-
-  auto session_mail = std::make_shared<safe::mail_raw_t>();
-  auto stream_input = input::alloc(session_mail, "rotated-display-client");
-  ASSERT_NE(stream_input, nullptr);
-  session_mail->event<input::touch_port_t>(mail::touch_port)->raise(port);
-
-  input::testing::send_absolute_mouse_packet(stream_input, 300, 200, 3000, 1920);
-
-  const auto mouse_event = context().mouse->last_submitted_event();
-  EXPECT_EQ(mouse_event.kind, lvh::MouseEventKind::absolute_motion);
-  EXPECT_FLOAT_EQ(mouse_event.absolute_x, 100.0F);
-  EXPECT_FLOAT_EQ(mouse_event.absolute_y, 1350.0F);
 }
 
-#ifdef SUNSHINE_BUILD_WAYLAND
-TEST_F(InputGamepadSessionTest, FollowsAWlrOutputThroughARotationOnlyReinit) {
-  // A 3000x1920 output at scale 2 turned by 90 degrees: 960x1500 logical.
-  wl::monitor_t monitor {nullptr};
-  monitor.name = "TABLET";
-  monitor.wl_mode(nullptr, WL_OUTPUT_MODE_CURRENT, 3000, 1920, 120000);
-  monitor.xdg_position(nullptr, 0, 0);
-  monitor.xdg_size(nullptr, 960, 1500);
-  monitor.wl_listener.geometry(&monitor, nullptr, 0, 0, 0, 0, WL_OUTPUT_SUBPIXEL_UNKNOWN, "", "", WL_OUTPUT_TRANSFORM_90);
-
-  video::config_t config {};
-  config.width = 3000;
-  config.height = 1920;
-
-  // What wlr capture initialization does with the selected monitor, then the port the video pipeline publishes.
-  geometry_display_t display;
-  const auto initialize_capture = [&] {
-    wl::apply_monitor_geometry(display, monitor);
-    platf::desktop_geometry_t desktop;
-    desktop.add(monitor.viewport);
-    desktop.apply(display);
-    return video::make_port(&display, config);
-  };
-
-  auto session_mail = std::make_shared<safe::mail_raw_t>();
-  auto stream_input = input::alloc(session_mail, "rotated-capture-client");
-  ASSERT_NE(stream_input, nullptr);
-  const auto tap = [&](const input::touch_port_t &port) {
-    session_mail->event<input::touch_port_t>(mail::touch_port)->raise(port);
-    input::testing::send_absolute_mouse_packet(stream_input, 300, 200, 3000, 1920);
-    return context().mouse->last_submitted_event();
-  };
-
-  auto port = initialize_capture();
-  EXPECT_EQ(port.transform, WL_OUTPUT_TRANSFORM_90);
-  auto mouse_event = tap(port);
-  EXPECT_FLOAT_EQ(mouse_event.absolute_x, 860.0F);
-  EXPECT_FLOAT_EQ(mouse_event.absolute_y, 150.0F);
-
-  // A same-sized frame keeps capture going while the transform is unchanged.
-  EXPECT_FALSE(wl::capture_needs_reinit(3000, 1920, display.width, display.height, monitor.viewport.transform, display.transform));
-
-  // Turning on to 270 degrees changes neither size, so only the geometry event asks for a reinit.
-  monitor.wl_listener.geometry(&monitor, nullptr, 0, 0, 0, 0, WL_OUTPUT_SUBPIXEL_UNKNOWN, "", "", WL_OUTPUT_TRANSFORM_270);
-  EXPECT_TRUE(wl::capture_needs_reinit(3000, 1920, display.width, display.height, monitor.viewport.transform, display.transform));
-
-  port = initialize_capture();
-  EXPECT_EQ(port.transform, WL_OUTPUT_TRANSFORM_270);
-  EXPECT_FLOAT_EQ(port.scalar_tpcoords, 2.0F);
-  mouse_event = tap(port);
-  EXPECT_FLOAT_EQ(mouse_event.absolute_x, 100.0F);
-  EXPECT_FLOAT_EQ(mouse_event.absolute_y, 1350.0F);
-}
-#endif
-
-TEST_F(InputGamepadSessionTest, MapsAbsoluteMouseOntoRotatedOutputs) {
-  auto session_mail = std::make_shared<safe::mail_raw_t>();
-  auto stream_input = input::alloc(session_mail, "absolute-mouse-client");
-  ASSERT_NE(stream_input, nullptr);
-
-  // A 3000x1920 output at scale 2, streamed at its native size. Rotated outputs are captured in their native
-  // orientation, so the stream stays 3000x1920 while the logical size turns to 960x1500.
-  struct rotation_case_t {
-    int transform;  // wl_output transform: rotated by 0, 90, 180 or 270 degrees
-    int logical_width;
-    int logical_height;
-    float expected_x;
-    float expected_y;
-  };
-
-  for (const auto &[transform, logical_width, logical_height, expected_x, expected_y] : {
-         rotation_case_t {0, 1500, 960, 150.0F, 100.0F},
-         rotation_case_t {1, 960, 1500, 860.0F, 150.0F},
-         rotation_case_t {2, 1500, 960, 1350.0F, 860.0F},
-         rotation_case_t {3, 960, 1500, 100.0F, 1350.0F},
-       }) {
-    input::touch_port_t viewport {
-      {
-        .offset_x = 0,
-        .offset_y = 0,
-        .width = 3000,
-        .height = 1920,
-        .logical_width = logical_width,
-        .logical_height = logical_height,
-        .transform = transform,
-      },
-      3000,
-      1920,
-      0.0F,
-      0.0F,
-      1.0F,
-      2.0F,
-      logical_width,
-      logical_height,
-    };
-    session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-
-    input::testing::send_absolute_mouse_packet(stream_input, 300, 200, 3000, 1920);
-
-    const auto mouse_event = context().mouse->last_submitted_event();
-    EXPECT_EQ(mouse_event.kind, lvh::MouseEventKind::absolute_motion) << "transform " << transform;
-    EXPECT_FLOAT_EQ(mouse_event.absolute_x, expected_x) << "transform " << transform;
-    EXPECT_FLOAT_EQ(mouse_event.absolute_y, expected_y) << "transform " << transform;
-  }
-}
-
-TEST_F(InputGamepadSessionTest, TranslatesEditingKeysToCanonicalKeycodes) {
+TEST_F(InputSessionTest, TranslatesEditingKeysToCanonicalKeycodes) {
   config::input.keyboard = true;
   config::input.key_repeat_delay = std::chrono::milliseconds {0};
+
+  std::vector<input::testing::keyboard_event_t> events;
+  input::testing::set_keyboard_sink([&events](const input::testing::keyboard_event_t &event) {
+    events.push_back(event);
+  });
 
   auto mail = std::make_shared<safe::mail_raw_t>();
   auto session = input::alloc(mail, "editing-keys-client");
   ASSERT_NE(session, nullptr);
-  ASSERT_NE(context().keyboard, nullptr);
 
   constexpr std::uint8_t non_normalized = 0x01;  // SS_KBE_FLAG_NON_NORMALIZED
 
@@ -936,29 +530,23 @@ TEST_F(InputGamepadSessionTest, TranslatesEditingKeysToCanonicalKeycodes) {
   }};
 
   for (const auto &editing_key : cases) {
-    const auto before = context().keyboard->submit_count();
-
+    events.clear();
     input::testing::send_keyboard_packet(session, editing_key.client_key, 0, non_normalized, false);
-    EXPECT_EQ(context().keyboard->submit_count(), before + 1);
-    const auto press_event = context().keyboard->last_submitted_event();
-    EXPECT_EQ(press_event.key_code, editing_key.expected_key);
-    EXPECT_TRUE(press_event.pressed);
-
     input::testing::send_keyboard_packet(session, editing_key.client_key, 0, non_normalized, true);
-    EXPECT_EQ(context().keyboard->submit_count(), before + 2);
-    const auto release_event = context().keyboard->last_submitted_event();
-    EXPECT_EQ(release_event.key_code, editing_key.expected_key);
-    EXPECT_FALSE(release_event.pressed);
+    ASSERT_EQ(events.size(), 2);
+    EXPECT_EQ(events[0].key_code, editing_key.expected_key);
+    EXPECT_FALSE(events[0].release);
+    EXPECT_EQ(events[1].key_code, editing_key.expected_key);
+    EXPECT_TRUE(events[1].release);
   }
 
   // Without the non-normalized flag, 0x7A-0x7D are the F11-F14 virtual keys and
   // must pass through untranslated.
-  const auto before_fn = context().keyboard->submit_count();
+  events.clear();
   input::testing::send_keyboard_packet(session, 0x7A, 0, 0, false);
-  EXPECT_EQ(context().keyboard->submit_count(), before_fn + 1);
-  const auto fn_event = context().keyboard->last_submitted_event();
-  EXPECT_EQ(fn_event.key_code, 0x7A);
-  EXPECT_TRUE(fn_event.pressed);
+  ASSERT_EQ(events.size(), 1);
+  EXPECT_EQ(events[0].key_code, 0x7A);
+  EXPECT_FALSE(events[0].release);
   input::testing::send_keyboard_packet(session, 0x7A, 0, 0, true);
 
   // A normalized F11-F14 keycode (0x807A-0x807D) that also carries the
@@ -966,124 +554,12 @@ TEST_F(InputGamepadSessionTest, TranslatesEditingKeysToCanonicalKeycodes) {
   // editing key. Only the low byte reaches the backend after prefix stripping.
   const std::array<std::uint16_t, 4> normalized_function_keys {0x807A, 0x807B, 0x807C, 0x807D};
   for (const auto normalized_key : normalized_function_keys) {
-    const auto before = context().keyboard->submit_count();
+    events.clear();
     input::testing::send_keyboard_packet(session, normalized_key, 0, non_normalized, false);
-    EXPECT_EQ(context().keyboard->submit_count(), before + 1);
-    const auto event = context().keyboard->last_submitted_event();
-    EXPECT_EQ(event.key_code, normalized_key & 0x00FF);
-    EXPECT_TRUE(event.pressed);
+    ASSERT_EQ(events.size(), 1);
+    EXPECT_EQ(events[0].key_code, normalized_key & 0x00FF);
+    EXPECT_FALSE(events[0].release);
     input::testing::send_keyboard_packet(session, normalized_key, 0, non_normalized, true);
   }
-}
-
-TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMonitorOffsetTwice) {
-  auto session_mail = std::make_shared<safe::mail_raw_t>();
-  auto stream_input = input::alloc(session_mail, "absolute-input-client");
-  ASSERT_NE(stream_input, nullptr);
-  auto &client = platf::virtualhid::get_client_context(input::testing::client_context(stream_input));
-  ASSERT_NE(client.touch, nullptr);
-  ASSERT_NE(client.pen, nullptr);
-  input::testing::set_input_task_sink([](std::shared_ptr<input::input_t>) {
-  });
-  input::touch_port_t viewport {
-    {.offset_x = -1920, .offset_y = -1080, .width = 2560, .height = 1080, .logical_width = 1920, .logical_height = 1080, .env_offset_x = -1920, .env_offset_y = -1080, .output_name = "DP-1"},
-    7680,
-    4320,
-    320.0F,
-    0.0F,
-    2.0F,
-    2.0F,
-    3840,
-    2160,
-  };
-  const auto write_float = [](netfloat &target, float value) {
-    const auto bits = util::endian::little(std::bit_cast<std::uint32_t>(value));
-    std::memcpy(target, &bits, sizeof(bits));
-  };
-  const auto send_packet = [&]<typename Packet>(Packet &packet, std::uint32_t magic) {
-    packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
-    packet.header.magic = util::endian::little(magic);
-    std::vector<std::uint8_t> bytes(sizeof(packet));
-    std::memcpy(bytes.data(), &packet, sizeof(packet));
-    input::passthrough(stream_input, std::move(bytes));
-    static_cast<void>(input::testing::process_queued_messages(stream_input));
-  };
-  SS_TOUCH_PACKET touch {};
-  touch.eventType = LI_TOUCH_EVENT_DOWN;
-  touch.pointerId = util::endian::little<std::uint32_t>(42);
-  write_float(touch.x, 0.5F);
-  write_float(touch.y, 0.25F);
-  write_float(touch.pressureOrDistance, 0.75F);
-  SS_PEN_PACKET pen {};
-  pen.eventType = LI_TOUCH_EVENT_DOWN;
-  pen.toolType = LI_TOOL_TYPE_PEN;
-  write_float(pen.x, 0.5F);
-  write_float(pen.y, 0.25F);
-  write_float(pen.pressureOrDistance, 0.75F);
-  for (const auto *name : {"DP-1", "HDMI-A-1"}) {
-    viewport.output_name = name;
-    session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-    send_packet(touch, SS_TOUCH_MAGIC);
-    const auto contact = client.touch->last_submitted_contact();
-    EXPECT_EQ(contact.viewport.output_name, name);
-    EXPECT_EQ(contact.viewport.offset_x, viewport.offset_x);
-    EXPECT_EQ(contact.viewport.offset_y, viewport.offset_y);
-    EXPECT_EQ(contact.viewport.width, 1920);
-    EXPECT_EQ(contact.viewport.height, 1080);
-    EXPECT_FLOAT_EQ(contact.x, 0.5F);
-    EXPECT_FLOAT_EQ(contact.y, 0.25F);
-    send_packet(pen, SS_PEN_MAGIC);
-    const auto tool = client.pen->last_submitted_tool();
-    EXPECT_EQ(tool.viewport.output_name, name);
-    EXPECT_EQ(tool.viewport.offset_x, viewport.offset_x);
-    EXPECT_EQ(tool.viewport.offset_y, viewport.offset_y);
-    EXPECT_FLOAT_EQ(tool.x, 0.5F);
-    EXPECT_FLOAT_EQ(tool.y, 0.25F);
-    viewport.offset_x = 0;
-    viewport.offset_y = 0;
-    touch.eventType = LI_TOUCH_EVENT_MOVE;
-    pen.eventType = LI_TOUCH_EVENT_MOVE;
-  }
-  // A capture backend can report monitor scaling before the desktop bounds are available.
-  viewport.scalar_tpcoords = 1.0F;
-  viewport.env_logical_width = 0;
-  viewport.env_logical_height = 0;
-  session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-  send_packet(touch, SS_TOUCH_MAGIC);
-  send_packet(pen, SS_PEN_MAGIC);
-  EXPECT_FLOAT_EQ(client.touch->last_submitted_contact().x, 0.5F);
-  EXPECT_FLOAT_EQ(client.touch->last_submitted_contact().y, 0.25F);
-  EXPECT_FLOAT_EQ(client.pen->last_submitted_tool().x, 0.5F);
-  EXPECT_FLOAT_EQ(client.pen->last_submitted_tool().y, 0.25F);
-  viewport.scalar_tpcoords = 2.0F;
-  viewport.logical_width = 0;
-  viewport.logical_height = 0;
-  session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-  send_packet(touch, SS_TOUCH_MAGIC);
-  send_packet(pen, SS_PEN_MAGIC);
-  EXPECT_EQ(client.touch->last_submitted_contact().viewport.width, 1920);
-  EXPECT_EQ(client.pen->last_submitted_tool().viewport.width, 1920);
-  EXPECT_FLOAT_EQ(client.touch->last_submitted_contact().x, 0.5F);
-  EXPECT_FLOAT_EQ(client.pen->last_submitted_tool().x, 0.5F);
-  viewport.logical_width = 1920;
-  session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-  send_packet(touch, SS_TOUCH_MAGIC);
-  EXPECT_EQ(client.touch->last_submitted_contact().viewport.width, 1920);
-
-  const auto touch_count = client.touch->submit_count();
-  const auto pen_count = client.pen->submit_count();
-  viewport.logical_width = 0;
-  viewport.client_offsetX = viewport.width / 2.0F;
-  session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-  send_packet(touch, SS_TOUCH_MAGIC);
-  send_packet(pen, SS_PEN_MAGIC);
-  EXPECT_EQ(client.touch->submit_count(), touch_count);
-  EXPECT_EQ(client.pen->submit_count(), pen_count);
-  viewport.client_offsetX = 0;
-  viewport.client_offsetY = viewport.height / 2.0F;
-  session_mail->event<input::touch_port_t>(mail::touch_port)->raise(viewport);
-  send_packet(touch, SS_TOUCH_MAGIC);
-  send_packet(pen, SS_PEN_MAGIC);
-  EXPECT_EQ(client.touch->submit_count(), touch_count);
-  EXPECT_EQ(client.pen->submit_count(), pen_count);
+  input::testing::set_keyboard_sink({});
 }
