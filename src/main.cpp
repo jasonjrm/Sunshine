@@ -536,6 +536,12 @@ int main(int argc, char *argv[]) {
 
   mainThreadLoop(shutdown_event);
 
+  // The signal handler ends the tray on its own thread; wait for that here too, or the process can
+  // exit and tear down Qt while the tray thread is still inside its event loop.
+  if (tray_is_enabled && config::sunshine.system_tray) {
+    system_tray::end_tray();
+  }
+
   permission_watcher.request_stop();
   if (permission_watcher.joinable()) {
     permission_watcher.join();

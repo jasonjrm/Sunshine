@@ -469,6 +469,9 @@ namespace system_tray {
       }
     }
 
+    // The signal handler and main() can both end the tray; only one of them may join the worker.
+    static std::mutex join_mutex;
+    const std::scoped_lock join_lock(join_mutex);
     if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) {
       worker.join();
     }

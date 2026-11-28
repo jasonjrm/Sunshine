@@ -330,6 +330,25 @@ TEST_F(SystemTrayTest, InitializesTrayForWorkflowConfiguration) {
   verify_menu();
   EXPECT_EQ(system_tray::end_tray(), 0);
 }
+
+TEST_F(SystemTrayTest, EndingFromTwoThreadsJoinsTheWorkerOnce) {
+  ASSERT_EQ(system_tray::init_tray_threaded(), 0);
+  if (!wait_for_tray_initialization(10s)) {
+    std::ignore = system_tray::end_tray();
+    GTEST_SKIP() << "The tray could not be created in this session";
+  }
+
+  // The signal handler and main() both end the tray during shutdown.
+  std::jthread signal_handler([]() {
+    EXPECT_EQ(system_tray::end_tray(), 0);
+  });
+  EXPECT_EQ(system_tray::end_tray(), 0);
+  signal_handler.join();
+
+  EXPECT_FALSE(system_tray::tray_initialized_for_testing());
+  ASSERT_EQ(system_tray::init_tray_threaded(), 0);
+  EXPECT_EQ(system_tray::end_tray(), 0);
+}
   #endif
 
   #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
