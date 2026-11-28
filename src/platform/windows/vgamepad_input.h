@@ -84,6 +84,18 @@ namespace platf::vgamepad {
   lvg::input_state_request make_input_state(std::uint32_t controller_id, const gamepad_state_t &state, lvg::profile profile, bool back_as_touchpad_click);
 
   /**
+   * @brief Check whether an input report should be resent while it stays unchanged.
+   *
+   * The driver sends a report only when input changes, but real controllers stream continuously and
+   * Steam's stick-to-mouse moves the pointer once per report. A held stick or trigger has to keep reports flowing.
+   *
+   * @param input Last input submitted for the gamepad.
+   * @param profile Driver profile; the Steam Controller profile streams from the driver itself.
+   * @return True when a stick or trigger is off neutral on a profile that needs host-side repeats.
+   */
+  bool input_needs_keepalive(const lvg::input_state_request &input, lvg::profile profile);
+
+  /**
    * @brief Translate a Moonlight touch event type to the driver's.
    *
    * @param li_event Moonlight `LI_TOUCH_EVENT_*` value.

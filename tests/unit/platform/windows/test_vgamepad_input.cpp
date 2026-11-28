@@ -181,6 +181,18 @@ TEST(VgamepadInputTest, PressesTheTouchpadWithBackOnlyWhenConfiguredForTouchpadP
   EXPECT_EQ(make_input_state(0, back, lvg::profile::xbox_series, true).buttons, platf::BACK);
 }
 
+TEST(VgamepadInputTest, KeepsHeldSticksAndTriggersStreaming) {
+  using platf::vgamepad::input_needs_keepalive;
+  using platf::vgamepad::make_input_state;
+  const platf::gamepad_state_t neutral {platf::A, 0, 0, 0, 0, 0, 0};
+  const platf::gamepad_state_t right_stick {0, 0, 0, 0, 0, 12000, 0};
+  const platf::gamepad_state_t trigger {0, 0, 40, 0, 0, 0, 0};
+  EXPECT_FALSE(input_needs_keepalive(make_input_state(0, neutral, lvg::profile::xbox_series, false), lvg::profile::xbox_series));
+  EXPECT_TRUE(input_needs_keepalive(make_input_state(0, right_stick, lvg::profile::xbox_series, false), lvg::profile::xbox_series));
+  EXPECT_TRUE(input_needs_keepalive(make_input_state(0, trigger, lvg::profile::dualsense, false), lvg::profile::dualsense));
+  EXPECT_FALSE(input_needs_keepalive(make_input_state(0, right_stick, lvg::profile::steam_controller, false), lvg::profile::steam_controller));
+}
+
 TEST(VgamepadInputTest, TranslatesTouchEvents) {
   using platf::vgamepad::to_touch_event;
   EXPECT_EQ(to_touch_event(LI_TOUCH_EVENT_DOWN), lvg::touch_event::down);

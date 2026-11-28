@@ -55,6 +55,11 @@ namespace platf::vgamepad {
     constexpr auto poll_interval = 4ms;
 
     /**
+     * @brief Resend an unchanged, non-neutral input report after this long (a real pad streams at 125+ Hz).
+     */
+    constexpr auto keepalive_interval = 8ms;
+
+    /**
      * @brief Polls (about 5 s) of fast retries for a controller the driver removed.
      */
     constexpr int fast_recreate_attempts = 1250;
@@ -277,6 +282,14 @@ namespace platf::vgamepad {
     return request;
   }
 
+  bool input_needs_keepalive(const lvg::input_state_request &input, const lvg::profile profile) {
+    if (profile == lvg::profile::steam_controller) {
+      return false;
+    }
+    return input.left_x != 0 || input.left_y != 0 || input.right_x != 0 || input.right_y != 0 ||
+           input.left_trigger != 0 || input.right_trigger != 0;
+  }
+
   std::optional<lvg::touch_event> to_touch_event(const std::uint8_t li_event) {
     switch (li_event) {
       case LI_TOUCH_EVENT_DOWN:
@@ -458,7 +471,8 @@ namespace platf::vgamepad {
     std::map<std::uint32_t, std::uint8_t> contact_of_pointer;  ///< Client pointer to touch contact.
     std::uint8_t free_contacts = 0x3;  ///< Bitmask of free touch contacts 0 and 1.
     std::array<std::uint8_t, 2> pointers_on_contact {};  ///< Steam Controller: client pointers holding each pad down.
-    std::optional<lvg::input_state_request> last_input;  ///< Replayed after recreation.
+    std::optional<lvg::input_state_request> last_input;  ///< Replayed after recreation and resent while held.
+    std::chrono::steady_clock::time_point last_input_sent {};  ///< When the input report last went to the driver.
     std::optional<lvg::battery_state_request> last_battery;  ///< Replayed after recreation.
 
     /**
@@ -599,6 +613,12 @@ namespace platf::vgamepad {
               recreate(nr);
             }
             continue;
+          }
+
+          // Keep a held stick or trigger streaming, as a real controller does.
+          if (const auto now = std::chrono::steady_clock::now(); slot.last_input && now - slot.last_input_sent >= keepalive_interval && input_needs_keepalive(*slot.last_input, slot.profile)) {
+            slot.last_input_sent = now;
+            observe(nr, client.submit_input_state(*slot.last_input), "input"sv);
           }
 
           for (int drained = 0; drained < feedback_drain_per_poll; ++drained) {
@@ -770,6 +790,7 @@ namespace platf::vgamepad {
     if (slot.needs_recreate) {
       return;
     }
+    slot.last_input_sent = std::chrono::steady_clock::now();
     impl->observe(nr, impl->client.submit_input_state(*slot.last_input), "input"sv);
   }
 
