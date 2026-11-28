@@ -9,7 +9,7 @@
 </div>
 
 > [!IMPORTANT]
-> **This is a fork of [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine) for Windows hosts.**
+> **This is a fork of [Sunshine](https://github.com/SunshineStream/Sunshine) (formerly LizardByte/Sunshine) for Windows hosts.**
 >
 > - Virtual gamepads come only from the free, MIT-licensed
 >   [libvirtualgamepad](https://github.com/Nonary/libvirtualgamepad) driver (VHF/UMDF2): DualSense, DualShock 4,
@@ -17,6 +17,8 @@
 >   adaptive triggers. Xbox 360 requests are emulated as Xbox Series.
 > - ViGEmBus and LizardByte's paid Virtual HID Broker (libvirtualhid) are not used. Keyboard and mouse use SendInput;
 >   touch and pen use the Windows synthetic pointer API.
+> - It does not call home: no update checks, release lookups, Featured page or donate links. The only outbound
+>   request is the cover-art search, and it runs only when you search in the Applications page.
 > - A few open upstream pull requests are carried as `carry upstream PR #N` merge commits and dropped once upstream
 >   merges them.
 > - Branch: `vgamepad`. Linux and macOS builds are not supported by this fork.
