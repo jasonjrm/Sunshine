@@ -2550,6 +2550,10 @@ namespace input {
       gamepadMask.reset();
     }
 
+    platf::input_t &platform_input() {
+      return platf_input;
+    }
+
     platf::client_input_t *client_context(const std::shared_ptr<input_t> &input) {
       return input->client_context.get();
     }

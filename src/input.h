@@ -86,6 +86,13 @@ namespace input {
     void set_platform_input(platf::input_t input);
 
     /**
+     * @brief Access the global platform input backend in a unit test.
+     *
+     * @return The backend set by set_platform_input() or created at startup.
+     */
+    platf::input_t &platform_input();
+
+    /**
      * @brief Access a retained stream's platform client devices in a unit test.
      *
      * @param input Retained input state.

@@ -8,6 +8,21 @@
   <h4 align="center">Self-hosted game stream host for Moonlight.</h4>
 </div>
 
+> [!IMPORTANT]
+> **This is a fork of [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine) for Windows hosts.**
+>
+> - Virtual gamepads come only from the free, MIT-licensed
+>   [libvirtualgamepad](https://github.com/Nonary/libvirtualgamepad) driver (VHF/UMDF2): DualSense, DualShock 4,
+>   Xbox One, Xbox Series, Switch Pro and Steam Controller, with gyro, touchpad, rumble, trigger rumble, LEDs and
+>   adaptive triggers. Xbox 360 requests are emulated as Xbox Series.
+> - ViGEmBus and LizardByte's paid Virtual HID Broker (libvirtualhid) are not used. Keyboard and mouse use SendInput;
+>   touch and pen use the Windows synthetic pointer API.
+> - A few open upstream pull requests are carried as `carry upstream PR #N` merge commits and dropped once upstream
+>   merges them.
+> - Branch: `vgamepad`. Linux and macOS builds are not supported by this fork.
+>
+> libvirtualgamepad is © Chase Payne, MIT License (`third-party/libvirtualgamepad/LICENSE`). Sunshine is GPLv3.
+
 <div align="center">
   <!-- Keep whitespace outside the badge links to avoid an underlined gap. -->
   <!-- Use raw HTML aliases to keep Doxygen's emitted comment delimiters balanced. -->

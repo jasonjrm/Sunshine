@@ -9,8 +9,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -376,14 +376,7 @@ namespace platf::vgamepad {
               std::memcpy(left.data(), payload.left_trigger.parameters, left.size());
               std::memcpy(right.data(), payload.right_trigger.parameters, right.size());
               // Both triggers travel in one output report, so both are always current.
-              messages.push_back(gamepad_feedback_msg_t::make_adaptive_triggers(
-                client_index,
-                DS_EFFECT_LEFT_TRIGGER | DS_EFFECT_RIGHT_TRIGGER,
-                payload.left_trigger.mode,
-                payload.right_trigger.mode,
-                left,
-                right
-              ));
+              messages.push_back(gamepad_feedback_msg_t::make_adaptive_triggers(client_index, DS_EFFECT_LEFT_TRIGGER | DS_EFFECT_RIGHT_TRIGGER, payload.left_trigger.mode, payload.right_trigger.mode, left, right));
             }
           }
           break;
@@ -423,6 +416,83 @@ namespace platf::vgamepad {
     return messages;
   }
 
+  namespace {
+    /**
+     * @brief The installed driver, through `lvg::client`.
+     */
+    class lvg_driver_t final: public driver_t {
+    public:
+      DWORD connect() override {
+        return client.connect();
+      }
+
+      lvg::profile_mask_t available_profiles() const override {
+        return client.available_profiles();
+      }
+
+      std::uint32_t maximum_controllers() const override {
+        return client.maximum_controllers();
+      }
+
+      DWORD create_controller(const std::uint32_t controller_id, const lvg::profile profile) override {
+        return driver->create_controller(controller_id, profile);
+      }
+
+      DWORD destroy_controller(const std::uint32_t controller_id) override {
+        return driver->destroy_controller(controller_id);
+      }
+
+      DWORD submit_input_state(const lvg::input_state_request &input) override {
+        return driver->submit_input_state(input);
+      }
+
+      DWORD submit_touch_state(const lvg::touch_state_request &input) override {
+        return client.submit_touch_state(input);
+      }
+
+      DWORD submit_motion_state(const lvg::motion_state_request &input) override {
+        return client.submit_motion_state(input);
+      }
+
+      DWORD submit_battery_state(const lvg::battery_state_request &input) override {
+        return driver->submit_battery_state(input);
+      }
+
+      DWORD poll_feedback(const std::uint32_t controller_id, lvg::feedback_event *event) override {
+        return driver->poll_feedback(controller_id, event);
+      }
+
+    private:
+      lvg::client client;  ///< Driver control handle; closing it releases every controller it created.
+    };
+
+    /**
+     * @brief Test override for the driver factory; empty in production.
+     *
+     * @return The factory slot.
+     */
+    driver_factory_t &driver_factory_override() {
+      static driver_factory_t factory;
+      return factory;
+    }
+
+    /**
+     * @brief Make the driver: the test override when set, otherwise the installed driver.
+     *
+     * @return Unconnected driver.
+     */
+    std::unique_ptr<driver_t> make_driver() {
+      if (const auto &factory = driver_factory_override()) {
+        return factory();
+      }
+      return std::make_unique<lvg_driver_t>();
+    }
+  }  // namespace
+
+  void testing::set_driver_factory(driver_factory_t factory) {
+    driver_factory_override() = std::move(factory);
+  }
+
   bool configured_gamepad_has_touchpad(const std::string_view configured) {
     if (configured == "auto"sv) {
       return true;
@@ -449,8 +519,7 @@ namespace platf::vgamepad {
   }
 
   bool driver_available() {
-    lvg::client client;
-    return client.connect() == ERROR_SUCCESS;
+    return make_driver()->connect() == ERROR_SUCCESS;
   }
 
   /**
@@ -490,7 +559,7 @@ namespace platf::vgamepad {
    * @brief Driver connection, slots and the feedback thread.
    */
   struct context_t::impl_t {
-    lvg::client client;  ///< Driver control handle; owns every slot it created.
+    std::unique_ptr<driver_t> driver;  ///< Driver connection; owns every slot it created.
     mutable std::mutex mutex;  ///< Serialises every client call (the client is not thread-safe).
     std::array<slot_t, MAX_GAMEPADS> slots;  ///< Controller slots by global gamepad index.
     int active_count = 0;  ///< Active slots; the worker sleeps while it is zero.
@@ -556,8 +625,8 @@ namespace platf::vgamepad {
      */
     void recreate(const int nr) {
       auto &slot = slots[nr];
-      std::ignore = client.destroy_controller(static_cast<std::uint32_t>(nr));
-      const auto status = client.create_controller(static_cast<std::uint32_t>(nr), slot.profile);
+      std::ignore = driver->destroy_controller(static_cast<std::uint32_t>(nr));
+      const auto status = driver->create_controller(static_cast<std::uint32_t>(nr), slot.profile);
       if (status != ERROR_SUCCESS) {
         // Keep trying for as long as the client keeps the controller: fast at first, then once a second.
         ++slot.recreate_attempts;
@@ -577,10 +646,10 @@ namespace platf::vgamepad {
       slot.contact_of_pointer.clear();
       slot.free_contacts = 0x3;
       if (slot.last_input) {
-        std::ignore = client.submit_input_state(*slot.last_input);
+        std::ignore = driver->submit_input_state(*slot.last_input);
       }
       if (slot.last_battery) {
-        std::ignore = client.submit_battery_state(*slot.last_battery);
+        std::ignore = driver->submit_battery_state(*slot.last_battery);
       }
       slot.request_motion();
       BOOST_LOG(info) << "Virtual gamepad "sv << nr << " recreated as "sv << display_name(slot.profile);
@@ -618,12 +687,12 @@ namespace platf::vgamepad {
           // Keep a held stick or trigger streaming, as a real controller does.
           if (const auto now = std::chrono::steady_clock::now(); slot.last_input && now - slot.last_input_sent >= keepalive_interval && input_needs_keepalive(*slot.last_input, slot.profile)) {
             slot.last_input_sent = now;
-            observe(nr, client.submit_input_state(*slot.last_input), "input"sv);
+            observe(nr, driver->submit_input_state(*slot.last_input), "input"sv);
           }
 
           for (int drained = 0; drained < feedback_drain_per_poll; ++drained) {
             lvg::feedback_event event {};
-            const auto status = client.poll_feedback(static_cast<std::uint32_t>(nr), &event);
+            const auto status = driver->poll_feedback(static_cast<std::uint32_t>(nr), &event);
             if (status == ERROR_NO_MORE_ITEMS) {
               break;
             }
@@ -665,20 +734,21 @@ namespace platf::vgamepad {
     std::lock_guard lock {impl->mutex};
     for (int nr = 0; nr < MAX_GAMEPADS; ++nr) {
       if (impl->slots[nr].active) {
-        std::ignore = impl->client.destroy_controller(static_cast<std::uint32_t>(nr));
+        std::ignore = impl->driver->destroy_controller(static_cast<std::uint32_t>(nr));
       }
     }
-    impl->client.close();
+    impl->driver.reset();  // Closing the handle releases anything left.
   }
 
   std::unique_ptr<context_t> context_t::create() {
     auto impl = std::make_unique<impl_t>();
-    if (const auto status = impl->client.connect(); status != ERROR_SUCCESS) {
+    impl->driver = make_driver();
+    if (const auto status = impl->driver->connect(); status != ERROR_SUCCESS) {
       BOOST_LOG(info) << "Virtual gamepad driver (libvirtualgamepad) is not available ["sv << util::hex(status).to_string_view() << ']';
       return nullptr;
     }
-    impl->available_profiles = impl->client.available_profiles();
-    impl->maximum_controllers = impl->client.maximum_controllers();
+    impl->available_profiles = impl->driver->available_profiles();
+    impl->maximum_controllers = impl->driver->maximum_controllers();
     if (impl->maximum_controllers < MAX_GAMEPADS) {
       BOOST_LOG(warning) << "Virtual gamepad driver supports only "sv << impl->maximum_controllers << " controllers"sv;
     }
@@ -710,18 +780,18 @@ namespace platf::vgamepad {
 
     std::unique_lock lock {impl->mutex};
     if (auto &slot = impl->slots[nr]; slot.active) {
-      std::ignore = impl->client.destroy_controller(static_cast<std::uint32_t>(nr));
+      std::ignore = impl->driver->destroy_controller(static_cast<std::uint32_t>(nr));
       impl->deactivate(slot);
     }
 
     // Creation returns ERROR_BUSY until PnP has removed a previous controller in this slot. Wait
     // without the lock so other gamepads' input and feedback keep flowing.
-    auto status = impl->client.create_controller(static_cast<std::uint32_t>(nr), choice->profile);
+    auto status = impl->driver->create_controller(static_cast<std::uint32_t>(nr), choice->profile);
     for (int attempt = 1; attempt < create_busy_attempts && status == ERROR_BUSY; ++attempt) {
       lock.unlock();
       std::this_thread::sleep_for(create_busy_wait);
       lock.lock();
-      status = impl->client.create_controller(static_cast<std::uint32_t>(nr), choice->profile);
+      status = impl->driver->create_controller(static_cast<std::uint32_t>(nr), choice->profile);
     }
     if (status != ERROR_SUCCESS) {
       BOOST_LOG(error) << "Couldn't create virtual gamepad "sv << nr << " ["sv << util::hex(status).to_string_view() << ']';
@@ -771,7 +841,7 @@ namespace platf::vgamepad {
     if (!slot.active) {
       return;
     }
-    if (const auto status = impl->client.destroy_controller(static_cast<std::uint32_t>(nr)); status != ERROR_SUCCESS && status != ERROR_NOT_FOUND) {
+    if (const auto status = impl->driver->destroy_controller(static_cast<std::uint32_t>(nr)); status != ERROR_SUCCESS && status != ERROR_NOT_FOUND) {
       BOOST_LOG(warning) << "Couldn't remove virtual gamepad "sv << nr << " ["sv << util::hex(status).to_string_view() << ']';
     }
     impl->deactivate(slot);
@@ -791,7 +861,7 @@ namespace platf::vgamepad {
       return;
     }
     slot.last_input_sent = std::chrono::steady_clock::now();
-    impl->observe(nr, impl->client.submit_input_state(*slot.last_input), "input"sv);
+    impl->observe(nr, impl->driver->submit_input_state(*slot.last_input), "input"sv);
   }
 
   void context_t::touch(const gamepad_touch_t &touch) {
@@ -870,7 +940,7 @@ namespace platf::vgamepad {
     request.x = to_normalized_touch(x);
     request.y = to_normalized_touch(touch.y);
     request.pressure = to_normalized_touch(touch.pressure);
-    impl->observe(nr, impl->client.submit_touch_state(request), "touch"sv);
+    impl->observe(nr, impl->driver->submit_touch_state(request), "touch"sv);
   }
 
   void context_t::motion(const gamepad_motion_t &motion) {
@@ -900,7 +970,7 @@ namespace platf::vgamepad {
     request.x_milli = to_milli_units(motion.x);
     request.y_milli = to_milli_units(motion.y);
     request.z_milli = to_milli_units(motion.z);
-    impl->observe(nr, impl->client.submit_motion_state(request), "motion"sv);
+    impl->observe(nr, impl->driver->submit_motion_state(request), "motion"sv);
   }
 
   void context_t::battery(const gamepad_battery_t &battery) {
@@ -923,7 +993,7 @@ namespace platf::vgamepad {
     if (slot.needs_recreate) {
       return;
     }
-    impl->observe(nr, impl->client.submit_battery_state(request), "battery"sv);
+    impl->observe(nr, impl->driver->submit_battery_state(request), "battery"sv);
   }
 
   std::vector<supported_gamepad_t> context_t::supported_gamepads() const {

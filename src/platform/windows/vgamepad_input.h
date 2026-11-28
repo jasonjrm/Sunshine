@@ -7,6 +7,7 @@
 // standard includes
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -149,6 +150,109 @@ namespace platf::vgamepad {
    * @return Messages to raise on the gamepad's feedback queue.
    */
   std::vector<gamepad_feedback_msg_t> decode_feedback(const lvg::feedback_event &event, std::uint16_t client_index, feedback_state_t &state);
+
+  /**
+   * @brief The calls the backend makes on the driver; production wraps `lvg::client`, tests use a fake.
+   *
+   * Calls are serialised by the caller, as `lvg::client` requires. Every call returns a Win32 status.
+   */
+  class driver_t {
+  public:
+    virtual ~driver_t() = default;
+
+    /**
+     * @brief Open the driver's control device.
+     *
+     * @return ERROR_SUCCESS or a Win32 error.
+     */
+    virtual DWORD connect() = 0;
+
+    /**
+     * @brief Profiles the driver can create.
+     *
+     * @return `lvg::profile_bit` mask.
+     */
+    virtual lvg::profile_mask_t available_profiles() const = 0;
+
+    /**
+     * @brief Number of controller slots the driver offers.
+     *
+     * @return Slot count.
+     */
+    virtual std::uint32_t maximum_controllers() const = 0;
+
+    /**
+     * @brief Create a controller in a slot.
+     *
+     * @param controller_id Slot.
+     * @param profile Driver profile.
+     * @return ERROR_SUCCESS, ERROR_BUSY while PnP removes a previous controller, or a Win32 error.
+     */
+    virtual DWORD create_controller(std::uint32_t controller_id, lvg::profile profile) = 0;
+
+    /**
+     * @brief Remove the controller in a slot.
+     *
+     * @param controller_id Slot.
+     * @return ERROR_SUCCESS, ERROR_NOT_FOUND, or a Win32 error.
+     */
+    virtual DWORD destroy_controller(std::uint32_t controller_id) = 0;
+
+    /**
+     * @brief Submit buttons, sticks and triggers.
+     *
+     * @param input Input report.
+     * @return Win32 status.
+     */
+    virtual DWORD submit_input_state(const lvg::input_state_request &input) = 0;
+
+    /**
+     * @brief Submit a touchpad contact.
+     *
+     * @param input Touch report.
+     * @return Win32 status.
+     */
+    virtual DWORD submit_touch_state(const lvg::touch_state_request &input) = 0;
+
+    /**
+     * @brief Submit a motion sample.
+     *
+     * @param input Motion report.
+     * @return Win32 status.
+     */
+    virtual DWORD submit_motion_state(const lvg::motion_state_request &input) = 0;
+
+    /**
+     * @brief Submit the battery state.
+     *
+     * @param input Battery report.
+     * @return Win32 status.
+     */
+    virtual DWORD submit_battery_state(const lvg::battery_state_request &input) = 0;
+
+    /**
+     * @brief Take the next feedback event for a slot without blocking.
+     *
+     * @param controller_id Slot.
+     * @param event Output event.
+     * @return ERROR_SUCCESS, ERROR_NO_MORE_ITEMS when nothing is pending, or a Win32 error.
+     */
+    virtual DWORD poll_feedback(std::uint32_t controller_id, lvg::feedback_event *event) = 0;
+  };
+
+  /**
+   * @brief Factory that makes the driver the backend uses.
+   */
+  using driver_factory_t = std::function<std::unique_ptr<driver_t>()>;
+
+  namespace testing {
+    /**
+     * @brief Replace the driver the backend creates, for tests.
+     *
+     * @param factory Factory to use; an empty function restores the real driver.
+     */
+    void set_driver_factory(driver_factory_t factory);
+  }  // namespace testing
 
   /**
    * @brief Check whether a configured `gamepad` option can expose a touchpad.

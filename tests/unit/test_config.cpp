@@ -180,29 +180,6 @@ namespace {
 
 }  // namespace
 
-TEST_F(ConfigPersistenceTest, AppendsMissingOptionWithoutReplacingExistingText) {
-  ASSERT_EQ(file_handler::write_file(config_file().string().c_str(), "# retained comment"), 0);
-
-  EXPECT_TRUE(config::persist_config_option_if_missing("gamepad_driver", "vgamepad"));
-  EXPECT_EQ(
-    file_handler::read_file(config_file().string().c_str()),
-    "# retained comment\ngamepad_driver = vgamepad\n"
-  );
-
-  EXPECT_FALSE(config::persist_config_option_if_missing("gamepad_driver", "none"));
-  EXPECT_EQ(
-    file_handler::read_file(config_file().string().c_str()),
-    "# retained comment\ngamepad_driver = vgamepad\n"
-  );
-}
-
-TEST_F(ConfigPersistenceTest, DoesNotReplaceAnExistingOption) {
-  ASSERT_EQ(file_handler::write_file(config_file().string().c_str(), "gamepad_driver = none\n"), 0);
-
-  EXPECT_FALSE(config::persist_config_option_if_missing("gamepad_driver", "vgamepad"));
-  EXPECT_EQ(file_handler::read_file(config_file().string().c_str()), "gamepad_driver = none\n");
-}
-
 TEST_F(ConfigPersistenceTest, AcceptsOnlyVgamepadAndNoneGamepadDrivers) {
   const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
   ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);

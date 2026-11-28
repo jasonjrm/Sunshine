@@ -476,17 +476,6 @@ namespace config {
    */
   std::optional<std::pair<int, int>> parse_aspect_ratio(std::string_view text);
 
-  /**
-   * @brief Persist a configuration option when the active file does not already define it.
-   *
-   * Existing text and comments are retained because the new setting is appended rather
-   * than serializing the complete configuration again.
-   *
-   * @param name Configuration option name.
-   * @param value Configuration option value.
-   * @return True when the option was appended successfully; otherwise, false.
-   */
-  bool persist_config_option_if_missing(std::string_view name, std::string_view value);
 
   /**
    * @brief Apply the configured stream resolution cap to a client-requested resolution.

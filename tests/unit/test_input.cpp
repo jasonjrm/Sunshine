@@ -30,6 +30,17 @@ extern "C" {
 #include "src/utility.h"
 #include "src/video.h"
 
+#ifdef _WIN32
+  // standard includes
+  #include <deque>
+  #include <map>
+  #include <mutex>
+  #include <optional>
+
+  // local includes
+  #include "src/platform/windows/vgamepad_input.h"
+#endif
+
 namespace {
   /**
    * @brief Protocol metadata for a fixed-size input packet.
@@ -340,7 +351,6 @@ TEST_F(InputSessionTest, SerializesArrivalAndStatePacketsForOneController) {
   EXPECT_EQ(input::testing::gamepad_id(stream_input, 0), -1);
 }
 
-
 TEST_F(InputSessionTest, YieldsAfterBoundedPacketBatch) {
   ASSERT_FALSE(task_pool.running());
   auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "bounded-input-batch");
@@ -563,3 +573,382 @@ TEST_F(InputSessionTest, TranslatesEditingKeysToCanonicalKeycodes) {
   }
   input::testing::set_keyboard_sink({});
 }
+
+#ifdef _WIN32
+namespace {
+  /**
+   * @brief What the fake libvirtualgamepad driver has been asked to do, shared with the test.
+   */
+  struct fake_vgamepad_state_t {
+    std::mutex mutex;  ///< Guards every field; the backend's feedback thread polls concurrently.
+    std::map<std::uint32_t, lvg::profile> controllers;  ///< Live controllers by slot.
+    std::map<std::uint32_t, lvg::input_state_request> inputs;  ///< Last input report by slot.
+    std::map<std::uint32_t, std::deque<lvg::feedback_event>> feedback;  ///< Pending feedback events by slot.
+
+    /**
+     * @brief Number of live controllers.
+     *
+     * @return Controller count.
+     */
+    std::size_t controller_count() {
+      std::lock_guard lock {mutex};
+      return controllers.size();
+    }
+
+    /**
+     * @brief Last input report submitted for a slot.
+     *
+     * @param slot Driver slot.
+     * @return Input report, zeroed when none was submitted.
+     */
+    lvg::input_state_request input(const int slot) {
+      std::lock_guard lock {mutex};
+      return inputs[static_cast<std::uint32_t>(slot)];
+    }
+
+    /**
+     * @brief Queue a PlayStation output report (rumble only) as feedback from the host.
+     *
+     * @param slot Driver slot.
+     * @param low Low-frequency motor.
+     * @param high High-frequency motor.
+     */
+    void push_rumble(const int slot, const std::uint16_t low, const std::uint16_t high) {
+      lvg::playstation_output_feedback payload {};
+      payload.low_frequency = low;
+      payload.high_frequency = high;
+      lvg::feedback_event event {};
+      event.type = lvg::feedback_type::playstation_output;
+      event.payload_size = sizeof(payload);
+      std::memcpy(event.payload, &payload, sizeof(payload));
+      std::lock_guard lock {mutex};
+      feedback[static_cast<std::uint32_t>(slot)].push_back(event);
+    }
+  };
+
+  /**
+   * @brief In-memory stand-in for the libvirtualgamepad driver.
+   */
+  class fake_vgamepad_driver_t final: public platf::vgamepad::driver_t {
+  public:
+    /**
+     * @brief Record into shared state.
+     *
+     * @param state State the test inspects.
+     */
+    explicit fake_vgamepad_driver_t(std::shared_ptr<fake_vgamepad_state_t> state):
+        state {std::move(state)} {}
+
+    DWORD connect() override {
+      return ERROR_SUCCESS;
+    }
+
+    lvg::profile_mask_t available_profiles() const override {
+      return lvg::profile_bit(lvg::profile::xbox_one) | lvg::profile_bit(lvg::profile::xbox_series) |
+             lvg::profile_bit(lvg::profile::dualshock_4) | lvg::profile_bit(lvg::profile::dualsense) |
+             lvg::profile_bit(lvg::profile::switch_pro) | lvg::profile_bit(lvg::profile::steam_controller);
+    }
+
+    std::uint32_t maximum_controllers() const override {
+      return 16;
+    }
+
+    DWORD create_controller(const std::uint32_t controller_id, const lvg::profile profile) override {
+      std::lock_guard lock {state->mutex};
+      state->controllers[controller_id] = profile;
+      return ERROR_SUCCESS;
+    }
+
+    DWORD destroy_controller(const std::uint32_t controller_id) override {
+      std::lock_guard lock {state->mutex};
+      state->inputs.erase(controller_id);
+      state->feedback.erase(controller_id);
+      return state->controllers.erase(controller_id) ? ERROR_SUCCESS : ERROR_NOT_FOUND;
+    }
+
+    DWORD submit_input_state(const lvg::input_state_request &input) override {
+      std::lock_guard lock {state->mutex};
+      if (!state->controllers.contains(input.controller_id)) {
+        return ERROR_NOT_FOUND;
+      }
+      state->inputs[input.controller_id] = input;
+      return ERROR_SUCCESS;
+    }
+
+    DWORD submit_touch_state(const lvg::touch_state_request & /*input*/) override {
+      return ERROR_SUCCESS;
+    }
+
+    DWORD submit_motion_state(const lvg::motion_state_request & /*input*/) override {
+      return ERROR_SUCCESS;
+    }
+
+    DWORD submit_battery_state(const lvg::battery_state_request & /*input*/) override {
+      return ERROR_SUCCESS;
+    }
+
+    DWORD poll_feedback(const std::uint32_t controller_id, lvg::feedback_event *event) override {
+      std::lock_guard lock {state->mutex};
+      auto &pending = state->feedback[controller_id];
+      if (pending.empty()) {
+        return ERROR_NO_MORE_ITEMS;
+      }
+      *event = pending.front();
+      pending.pop_front();
+      return ERROR_SUCCESS;
+    }
+
+  private:
+    std::shared_ptr<fake_vgamepad_state_t> state;  ///< Shared with the test.
+  };
+
+  /**
+   * @brief Fixture that routes gamepads to a fake libvirtualgamepad driver.
+   */
+  class InputVgamepadSessionTest: public ::testing::Test {
+  protected:
+    /**
+     * @brief Install the fake driver and a platform backend that uses it.
+     */
+    void SetUp() override {
+      original_input_ = config::input;
+      config::input.controller = true;
+      config::input.gamepad = "xseries";
+      config::input.gamepad_driver = config::GAMEPAD_DRIVER_VGAMEPAD;
+      platf::vgamepad::testing::set_driver_factory([state = state_]() {
+        return std::make_unique<fake_vgamepad_driver_t>(state);
+      });
+
+      auto platform_input = platf::input();
+      ASSERT_TRUE(platform_input);
+      input::testing::set_platform_input(std::move(platform_input));
+    }
+
+    /**
+     * @brief Destroy retained sessions, restore the real driver and the configuration.
+     */
+    void TearDown() override {
+      input::testing::set_input_packet_hook({});
+      input::testing::set_input_task_sink({});
+      input::terminate_gamepads();
+      input::testing::set_platform_input({});
+      platf::vgamepad::testing::set_driver_factory({});
+      config::input = std::move(original_input_);
+    }
+
+    /**
+     * @brief Fake driver state for the current test.
+     *
+     * @return Shared state.
+     */
+    fake_vgamepad_state_t &driver() const {
+      return *state_;
+    }
+
+  private:
+    std::shared_ptr<fake_vgamepad_state_t> state_ = std::make_shared<fake_vgamepad_state_t>();  ///< Fake driver state.
+    config::input_t original_input_;  ///< Input configuration restored after each test.
+  };
+
+  /**
+   * @brief Wait briefly for a feedback message from the backend's poll thread.
+   *
+   * @param queue Feedback queue of the stream.
+   * @return The message, or no value after the timeout.
+   */
+  std::optional<platf::gamepad_feedback_msg_t> pop_feedback(const platf::feedback_queue_t &queue) {
+    if (auto message = queue->pop(std::chrono::milliseconds {500})) {
+      return *message;
+    }
+    return std::nullopt;
+  }
+}  // namespace
+
+TEST_F(InputVgamepadSessionTest, ConvertsConfiguredGuideComboOnlyWhileAllButtonsArePressed) {
+  config::input.back_button_timeout = std::chrono::milliseconds {-1};
+  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "guide-chord");
+  ASSERT_NE(stream_input, nullptr);
+  const auto id = input::testing::alloc_gamepad(stream_input, 0, {LI_CTYPE_XBOX, 0, 0});
+  ASSERT_GE(id, 0);
+
+  const auto send_buttons = [&](std::uint32_t buttons, std::uint8_t left_trigger = 0, std::uint8_t right_trigger = 0) {
+    NV_MULTI_CONTROLLER_PACKET packet {};
+    packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+    packet.header.magic = util::endian::little(MULTI_CONTROLLER_MAGIC_GEN5);
+    packet.controllerNumber = 0;
+    packet.activeGamepadMask = 1;
+    packet.buttonFlags = static_cast<std::uint16_t>(buttons);
+    packet.buttonFlags2 = static_cast<std::uint16_t>(buttons >> 16);
+    packet.leftTrigger = left_trigger;
+    packet.rightTrigger = right_trigger;
+    std::vector<std::uint8_t> bytes(sizeof(packet));
+    std::memcpy(bytes.data(), &packet, sizeof(packet));
+    input::passthrough(stream_input, std::move(bytes));
+    input::testing::process_queued_messages(stream_input);
+    return driver().input(id);
+  };
+  const auto has = [](const lvg::input_state_request &input, std::uint32_t button) {
+    return (input.buttons & button) != 0;
+  };
+
+  constexpr auto chord = platf::X | platf::Y | platf::LEFT_BUTTON | platf::RIGHT_BUTTON;
+  const auto disabled = send_buttons(chord);
+  EXPECT_FALSE(has(disabled, platf::HOME));
+  EXPECT_TRUE(has(disabled, platf::X));
+
+  config::input.guide_button_combo = chord;
+  const auto partial = send_buttons(chord & ~platf::Y);
+  EXPECT_FALSE(has(partial, platf::HOME));
+  EXPECT_TRUE(has(partial, platf::X));
+  EXPECT_TRUE(has(partial, platf::LEFT_BUTTON));
+
+  const auto pressed = send_buttons(chord | platf::A | platf::DPAD_UP);
+  EXPECT_TRUE(has(pressed, platf::HOME));
+  EXPECT_TRUE(has(pressed, platf::A));
+  EXPECT_TRUE(has(pressed, platf::DPAD_UP));
+  for (const auto button : {platf::X, platf::Y, platf::LEFT_BUTTON, platf::RIGHT_BUTTON}) {
+    EXPECT_FALSE(has(pressed, button));
+  }
+
+  EXPECT_TRUE(has(send_buttons(chord | platf::A), platf::HOME));
+  const auto partly_released = send_buttons(platf::X | platf::LEFT_BUTTON | platf::A);
+  EXPECT_FALSE(has(partly_released, platf::HOME));
+  EXPECT_TRUE(has(partly_released, platf::X));
+  EXPECT_TRUE(has(partly_released, platf::LEFT_BUTTON));
+
+  const auto released = send_buttons(platf::A | platf::DPAD_DOWN);
+  EXPECT_FALSE(has(released, platf::HOME));
+  EXPECT_TRUE(has(released, platf::A));
+  EXPECT_TRUE(has(released, platf::DPAD_DOWN));
+  const auto separate_button = send_buttons(platf::X);
+  EXPECT_TRUE(has(separate_button, platf::X));
+  EXPECT_FALSE(has(separate_button, platf::HOME));
+
+  EXPECT_TRUE(has(send_buttons(chord), platf::HOME));
+  EXPECT_FALSE(has(send_buttons(0), platf::HOME));
+
+  config::input.guide_button_combo = platf::A | config::GUIDE_COMBO_L2 | config::GUIDE_COMBO_R2;
+  EXPECT_FALSE(has(send_buttons(platf::A, 127, 255), platf::HOME));
+  EXPECT_FALSE(has(send_buttons(platf::A, 255, 127), platf::HOME));
+  const auto trigger_chord = send_buttons(platf::A, 128, 255);
+  EXPECT_TRUE(has(trigger_chord, platf::HOME));
+  EXPECT_FALSE(has(trigger_chord, platf::A));
+  EXPECT_EQ(trigger_chord.left_trigger, 0);
+  EXPECT_EQ(trigger_chord.right_trigger, 0);
+  const auto trigger_released = send_buttons(platf::A, 127, 255);
+  EXPECT_FALSE(has(trigger_released, platf::HOME));
+  EXPECT_TRUE(has(trigger_released, platf::A));
+  EXPECT_GT(trigger_released.left_trigger, 0);
+}
+
+TEST_F(InputVgamepadSessionTest, ReusesGamepadsAcrossPauseAndDestroysThemOnTermination) {
+  const std::string session_id = "paired-client-certificate";
+  auto first = input::alloc(std::make_shared<safe::mail_raw_t>(), session_id);
+  ASSERT_NE(first, nullptr);
+
+  const platf::gamepad_arrival_t metadata {LI_CTYPE_XBOX, 0, 0};
+  const auto original_id = input::testing::alloc_gamepad(first, 0, metadata);
+  ASSERT_GE(original_id, 0);
+  EXPECT_EQ(driver().controller_count(), 1u);
+
+  const std::weak_ptr<input::input_t> paused = first;
+  first.reset();
+  EXPECT_FALSE(paused.expired());
+  EXPECT_EQ(driver().controller_count(), 1u);
+
+  auto resumed = input::alloc(std::make_shared<safe::mail_raw_t>(), session_id);
+  ASSERT_NE(resumed, nullptr);
+  EXPECT_EQ(paused.lock(), resumed);
+  EXPECT_EQ(input::testing::gamepad_id(resumed, 0), original_id);
+  EXPECT_EQ(driver().controller_count(), 1u);
+
+  input::terminate_gamepads(session_id);
+  EXPECT_EQ(input::testing::gamepad_id(resumed, 0), -1);
+  EXPECT_EQ(driver().controller_count(), 0u);
+
+  auto replacement = input::alloc(std::make_shared<safe::mail_raw_t>(), session_id);
+  EXPECT_NE(replacement, resumed);
+}
+
+TEST_F(InputVgamepadSessionTest, ReplaysMotionAndRumbleAfterResumedControllerArrival) {
+  config::input.gamepad = "ds5";
+  const std::string session_id = "late-controller-arrival";
+  const auto capabilities = static_cast<std::uint16_t>(LI_CCAP_ACCEL | LI_CCAP_GYRO | LI_CCAP_RUMBLE);
+  auto first_mail = std::make_shared<safe::mail_raw_t>();
+  auto stream_input = input::alloc(first_mail, session_id);
+  const auto id = input::testing::alloc_gamepad(stream_input, 0, {LI_CTYPE_PS, capabilities, 0});
+  ASSERT_GE(id, 0);
+  auto old_queue = first_mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+  while (old_queue->pop(std::chrono::milliseconds {0})) {
+    // Discard initial motion requests before simulating a reconnect.
+  }
+
+  const auto expect_motion_requests = [](const platf::feedback_queue_t &queue) {
+    for (const auto motion_type : {LI_MOTION_TYPE_ACCEL, LI_MOTION_TYPE_GYRO}) {
+      const auto request = queue->pop(std::chrono::milliseconds {0});
+      ASSERT_TRUE(request);
+      EXPECT_EQ(request->type, platf::gamepad_feedback_e::set_motion_event_state);
+      EXPECT_EQ(request->id, 0);
+      EXPECT_EQ(request->data.motion_event_state.motion_type, motion_type);
+      EXPECT_EQ(request->data.motion_event_state.report_rate, 100);
+    }
+  };
+
+  for (int reconnect = 0; reconnect < 3; ++reconnect) {
+    auto resumed_mail = std::make_shared<safe::mail_raw_t>();
+    auto resumed = input::alloc(resumed_mail, session_id);
+    ASSERT_EQ(resumed, stream_input);
+    auto feedback = resumed_mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+    // Model the client discarding requests received before controller assignment.
+    expect_motion_requests(feedback);
+    ASSERT_FALSE(feedback->pop(std::chrono::milliseconds {0}));
+    driver().push_rumble(id, 1234, 5678);
+    ASSERT_TRUE(pop_feedback(feedback));
+
+    SS_CONTROLLER_ARRIVAL_PACKET arrival {};
+    arrival.header.size = util::endian::big<std::uint32_t>(sizeof(arrival) - sizeof(arrival.header.size));
+    arrival.header.magic = util::endian::little(SS_CONTROLLER_ARRIVAL_MAGIC);
+    arrival.controllerNumber = 0;
+    arrival.type = LI_CTYPE_PS;
+    arrival.capabilities = util::endian::little(capabilities);
+    std::vector<std::uint8_t> bytes(sizeof(arrival));
+    std::memcpy(bytes.data(), &arrival, sizeof(arrival));
+    input::passthrough(resumed, std::move(bytes));
+    input::testing::process_queued_messages(resumed);
+
+    expect_motion_requests(feedback);
+    // Identical feedback sent before client readiness must not suppress this rumble.
+    driver().push_rumble(id, 1234, 5678);
+    const auto rumble = pop_feedback(feedback);
+    ASSERT_TRUE(rumble);
+    EXPECT_EQ(rumble->type, platf::gamepad_feedback_e::rumble);
+    EXPECT_EQ(rumble->data.rumble.lowfreq, 1234);
+    EXPECT_EQ(rumble->data.rumble.highfreq, 5678);
+    EXPECT_FALSE(old_queue->pop(std::chrono::milliseconds {0}));
+    EXPECT_EQ(input::testing::gamepad_id(resumed, 0), id);
+    EXPECT_EQ(driver().controller_count(), 1u);
+    old_queue = std::move(feedback);
+  }
+}
+
+TEST_F(InputVgamepadSessionTest, ReportsMissingRetainedBackendOnArrival) {
+  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "missing-retained-backend");
+  const platf::gamepad_arrival_t metadata {LI_CTYPE_XBOX, 0, 0};
+  const auto id = input::testing::alloc_gamepad(stream_input, 0, metadata);
+  ASSERT_GE(id, 0);
+  platf::free_gamepad(input::testing::platform_input(), id);
+  EXPECT_EQ(input::testing::alloc_gamepad(stream_input, 0, metadata), -1);
+}
+
+TEST_F(InputVgamepadSessionTest, CreatesTheProfileTheClientReports) {
+  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "client-type");
+  config::input.gamepad = "auto";
+  const auto ps = input::testing::alloc_gamepad(stream_input, 0, {LI_CTYPE_PS, LI_CCAP_GYRO, 0});
+  const auto nintendo = input::testing::alloc_gamepad(stream_input, 1, {LI_CTYPE_NINTENDO, 0, 0});
+  ASSERT_GE(ps, 0);
+  ASSERT_GE(nintendo, 0);
+  std::lock_guard lock {driver().mutex};
+  EXPECT_EQ(driver().controllers.at(static_cast<std::uint32_t>(ps)), lvg::profile::dualsense);
+  EXPECT_EQ(driver().controllers.at(static_cast<std::uint32_t>(nintendo)), lvg::profile::switch_pro);
+}
+#endif
