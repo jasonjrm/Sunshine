@@ -589,6 +589,8 @@ namespace {
     int failed_creates = 0;  ///< Create calls left that report ERROR_NOT_SUPPORTED.
     bool dead = false;  ///< The control device went away: every call fails until a new connection opens.
     int connects = 0;  ///< Connections opened so far.
+    bool refuse_connects = false;  ///< The driver is gone: connect() fails.
+    int not_ready_submits = 0;  ///< Input submits left that report ERROR_NOT_READY (one controller, not the device).
 
     /**
      * @brief Number of connections opened.
@@ -667,6 +669,9 @@ namespace {
 
     DWORD connect() override {
       std::lock_guard lock {state->mutex};
+      if (state->refuse_connects) {
+        return ERROR_FILE_NOT_FOUND;
+      }
       ++state->connects;
       state->dead = false;  // A new connection reaches the restarted driver.
       connected = true;
@@ -714,6 +719,10 @@ namespace {
       std::lock_guard lock {state->mutex};
       if (state->dead) {
         return ERROR_INVALID_HANDLE;
+      }
+      if (state->not_ready_submits > 0) {
+        --state->not_ready_submits;
+        return ERROR_NOT_READY;
       }
       if (!state->controllers.contains(input.controller_id)) {
         return ERROR_NOT_FOUND;
@@ -1101,5 +1110,51 @@ TEST_F(InputVgamepadSessionTest, DoesNotReconnectForAnOrdinaryCreateFailure) {
   auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "unsupported");
   EXPECT_EQ(input::testing::alloc_gamepad(stream_input, 0, {LI_CTYPE_XBOX, 0, 0}), -1);
   EXPECT_EQ(driver().connect_count(), 1);
+}
+
+TEST_F(InputVgamepadSessionTest, RecreatesOnlyTheAffectedPadWhenOneControllerIsNotReady) {
+  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "not-ready");
+  const auto id = input::testing::alloc_gamepad(stream_input, 0, {LI_CTYPE_XBOX, 0, 0});
+  ASSERT_GE(id, 0);
+  {
+    std::lock_guard lock {driver().mutex};
+    driver().not_ready_submits = 1;
+  }
+  platf::gamepad_update(input::testing::platform_input(), id, {platf::B, 0, 0, 0, 0, 0, 0});
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {2};
+  while (driver().input(id).buttons != platf::B && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds {5});
+  }
+  EXPECT_EQ(driver().input(id).buttons, platf::B);  // recreated and replayed on the same connection
+  EXPECT_EQ(driver().connect_count(), 1);
+}
+
+TEST_F(InputVgamepadSessionTest, ReportsTheDriverUnavailableOnlyWhileItCannotBeReopened) {
+  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "driver-gone");
+  const auto id = input::testing::alloc_gamepad(stream_input, 0, {LI_CTYPE_XBOX, 0, 0});
+  ASSERT_GE(id, 0);
+  EXPECT_TRUE(platf::vgamepad::driver_available());
+  {
+    std::lock_guard lock {driver().mutex};
+    driver().dead = true;
+    driver().refuse_connects = true;
+  }
+  platf::gamepad_update(input::testing::platform_input(), id, {platf::A, 0, 0, 0, 0, 0, 0});
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {3};
+  while (platf::vgamepad::driver_available() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds {5});
+  }
+  EXPECT_FALSE(platf::vgamepad::driver_available());
+
+  {
+    std::lock_guard lock {driver().mutex};
+    driver().refuse_connects = false;
+  }
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+  while ((!platf::vgamepad::driver_available() || driver().controller_count() == 0) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+  }
+  EXPECT_TRUE(platf::vgamepad::driver_available());
+  EXPECT_EQ(driver().controller_count(), 1u);
 }
 #endif

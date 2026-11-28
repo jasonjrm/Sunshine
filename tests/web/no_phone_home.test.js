@@ -15,6 +15,8 @@ import router from '../../src_assets/common/assets/web/router.js'
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../src_assets/common/assets/web')
 const navbarSource = readFileSync(join(webRoot, 'Navbar.vue'), 'utf8')
 const FORBIDDEN_HOSTS = /api\.github\.com|app\.lizardbyte\.dev|docs\.lizardbyte\.dev/
+// The one LizardByte request kept on purpose: on-demand cover-art search in the app editor.
+const ALLOWED_LIZARDBYTE_URL = 'https://raw.githubusercontent.com/LizardByte/GameDB/gh-pages'
 
 /**
  * @brief List Web UI source files, skipping static locale catalogs and images.
@@ -40,6 +42,14 @@ describe('web UI does not call home', () => {
   it('has no source references to GitHub release APIs or LizardByte services', () => {
     const offenders = webSources(webRoot).filter(path => FORBIDDEN_HOSTS.test(readFileSync(path, 'utf8')))
     expect(offenders).toEqual([])
+  })
+
+  it('reaches LizardByte only through the on-demand cover-art search', () => {
+    const references = webSources(webRoot).flatMap(path =>
+      [...readFileSync(path, 'utf8').matchAll(/https?:\/\/[^\s'"`)]*lizardbyte[^\s'"`)]*/gi)].map(match => ({ path, url: match[0] }))
+    )
+    expect(references.map(reference => reference.url.replace(/\/$/, ''))).toEqual([ALLOWED_LIZARDBYTE_URL])
+    expect(references[0].path).toMatch(/Apps\.vue$/)
   })
 
   it('only requests local endpoints when the applications page is created', async () => {

@@ -1919,7 +1919,7 @@ namespace config {
       }
     }
     if (csrf_invalid_config) {
-      BOOST_LOG(warning) << "Please refer to: https://docs.lizardbyte.dev/projects/sunshine/latest/md_docs_2configuration.html#csrf_allowed_origins"sv;
+      BOOST_LOG(warning) << "Please refer to csrf_allowed_origins in docs/configuration.md: https://github.com/jasonjrm/Sunshine/blob/vgamepad/docs/configuration.md#csrf_allowed_origins"sv;
     }
 
     int to = -1;
@@ -2105,6 +2105,11 @@ namespace config {
       apply_flags(it->second.c_str());
 
       vars.erase(it);
+    }
+
+    // Options this build removed; configs saved by earlier versions may still carry them.
+    for (const auto removed : {"notify_pre_releases"sv, "virtualhid_randomize_mac"sv}) {
+      vars.erase(std::string {removed});
     }
 
     if (sunshine.min_log_level <= 3) {

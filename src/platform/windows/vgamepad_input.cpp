@@ -82,6 +82,12 @@ namespace platf::vgamepad {
     std::atomic<int> live_contexts {0};
 
     /**
+     * @brief Live contexts whose driver connection is open. A context keeps counting while it reconnects
+     *        and stops counting only once reopening the driver fails.
+     */
+    std::atomic<int> connected_contexts {0};
+
+    /**
      * @brief Check whether a driver status means the control device itself is gone or stopped.
      *
      * ERROR_DEVICE_REMOVED and ERROR_NOT_FOUND are per controller (sleep, PnP removal) and are recovered by
@@ -91,8 +97,10 @@ namespace platf::vgamepad {
      * @return True when only a new connection can recover.
      */
     bool is_dead_handle(const DWORD status) {
-      return status == ERROR_INVALID_HANDLE || status == ERROR_NOT_READY || status == ERROR_NO_SUCH_DEVICE ||
-             status == ERROR_DEV_NOT_EXIST || status == ERROR_BAD_COMMAND;
+      // ERROR_NOT_READY is deliberately absent: the driver also returns it for one controller (inactive or
+      // stopping slot, device powered off around sleep), and reconnecting would drop every other pad.
+      return status == ERROR_INVALID_HANDLE || status == ERROR_NO_SUCH_DEVICE || status == ERROR_DEV_NOT_EXIST ||
+             status == ERROR_BAD_COMMAND;
     }
 
     /**
@@ -535,7 +543,11 @@ namespace platf::vgamepad {
   }
 
   bool driver_available() {
-    return live_contexts.load(std::memory_order_acquire) > 0 || make_driver()->connect() == ERROR_SUCCESS;
+    if (live_contexts.load(std::memory_order_acquire) > 0) {
+      // A context holds the exclusive device; it knows whether the driver is reachable.
+      return connected_contexts.load(std::memory_order_acquire) > 0;
+    }
+    return make_driver()->connect() == ERROR_SUCCESS;
   }
 
   /**
@@ -592,6 +604,20 @@ namespace platf::vgamepad {
     std::uint32_t maximum_controllers = 0;  ///< Read at connect and reconnect; guarded by the mutex.
     std::condition_variable wake;  ///< Wakes the worker when a slot becomes active or on shutdown.
     std::chrono::steady_clock::time_point last_reconnect {};  ///< Last attempt to reopen the driver.
+
+    bool connected = false;  ///< Whether this context's driver connection is open (counted in connected_contexts).
+
+    /**
+     * @brief Record whether the driver connection is open, keeping connected_contexts in step.
+     *
+     * @param now_connected New connection state.
+     */
+    void set_connected(const bool now_connected) {
+      if (connected != now_connected) {
+        connected = now_connected;
+        connected_contexts.fetch_add(now_connected ? 1 : -1, std::memory_order_acq_rel);
+      }
+    }
 
     /**
      * @brief Read the profile mask and slot count from a freshly opened driver. Caller holds the mutex.
@@ -671,8 +697,10 @@ namespace platf::vgamepad {
       driver.reset();  // The control device is exclusive: close the stale handle before opening a new one.
       driver = make_driver();
       if (driver->connect() != ERROR_SUCCESS) {
+        set_connected(false);
         return false;
       }
+      set_connected(true);
       read_driver_info();
       for (auto &slot : slots) {
         if (slot.active) {
@@ -803,13 +831,21 @@ namespace platf::vgamepad {
       }
     }
     impl->driver.reset();  // Closing the handle releases anything left.
+    impl->set_connected(false);
     live_contexts.fetch_sub(1, std::memory_order_acq_rel);
   }
 
   std::unique_ptr<context_t> context_t::create() {
     auto impl = std::make_unique<impl_t>();
     impl->driver = make_driver();
-    if (const auto status = impl->driver->connect(); status != ERROR_SUCCESS) {
+    // A capability probe may hold the exclusive device for an instant; give it a moment rather than give up.
+    auto status = impl->driver->connect();
+    for (int attempt = 0; attempt < 10 && status == ERROR_SHARING_VIOLATION; ++attempt) {
+      std::this_thread::sleep_for(20ms);
+      impl->driver = make_driver();
+      status = impl->driver->connect();
+    }
+    if (status != ERROR_SUCCESS) {
       BOOST_LOG(info) << "Virtual gamepad driver (libvirtualgamepad) is not available ["sv << util::hex(status).to_string_view() << ']';
       return nullptr;
     }
@@ -817,6 +853,7 @@ namespace platf::vgamepad {
     if (impl->maximum_controllers < MAX_GAMEPADS) {
       BOOST_LOG(warning) << "Virtual gamepad driver supports only "sv << impl->maximum_controllers << " controllers"sv;
     }
+    impl->set_connected(true);
     live_contexts.fetch_add(1, std::memory_order_acq_rel);
     BOOST_LOG(info) << "Using the libvirtualgamepad driver for virtual gamepads"sv;
     return std::unique_ptr<context_t> {new context_t {std::move(impl)}};
@@ -825,17 +862,25 @@ namespace platf::vgamepad {
   int context_t::alloc(const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
     const auto nr = id.globalIndex;
     std::lock_guard lock {impl->mutex};
-    if (nr < 0 || nr >= MAX_GAMEPADS || static_cast<std::uint32_t>(nr) >= impl->maximum_controllers) {
-      BOOST_LOG(warning) << "Gamepad "sv << nr << " is beyond the virtual gamepad driver's controller limit"sv;
-      return -1;
-    }
 
-    const auto choice = select_profile(config::input.gamepad, metadata, config::input.motion_as_ds4, config::input.touchpad_as_ds4, impl->available_profiles);
+    // Pick the profile against the driver's current mask and slot count. Done again after a reconnect,
+    // because a restarted (or updated) driver may offer something different.
+    const auto choose = [&]() -> std::optional<profile_choice_t> {
+      if (nr < 0 || nr >= MAX_GAMEPADS || static_cast<std::uint32_t>(nr) >= impl->maximum_controllers) {
+        BOOST_LOG(warning) << "Gamepad "sv << nr << " is beyond the virtual gamepad driver's controller limit"sv;
+        return std::nullopt;
+      }
+      auto picked = select_profile(config::input.gamepad, metadata, config::input.motion_as_ds4, config::input.touchpad_as_ds4, impl->available_profiles);
+      if (!picked) {
+        BOOST_LOG(error) << "The virtual gamepad driver offers no controller profiles"sv;
+      }
+      return picked;
+    };
+
+    auto choice = choose();
     if (!choice) {
-      BOOST_LOG(error) << "The virtual gamepad driver offers no controller profiles"sv;
       return -1;
     }
-    BOOST_LOG(info) << "Gamepad "sv << nr << " will be "sv << display_name(choice->profile) << " ("sv << choice->reason << ')';
 
     if (auto &slot = impl->slots[nr]; slot.active) {
       std::ignore = impl->driver->destroy_controller(static_cast<std::uint32_t>(nr));
@@ -846,13 +891,18 @@ namespace platf::vgamepad {
     // here: alloc runs on the input thread. The worker creates it once the slot is free.
     auto status = impl->driver->create_controller(static_cast<std::uint32_t>(nr), choice->profile);
     if (is_dead_handle(status) && impl->reconnect()) {
-      // The driver restarted while no controller was using it; the new handle gets this one too.
+      // The driver restarted while no controller was using it.
+      choice = choose();
+      if (!choice) {
+        return -1;
+      }
       status = impl->driver->create_controller(static_cast<std::uint32_t>(nr), choice->profile);
     }
     if (status != ERROR_SUCCESS && status != ERROR_BUSY) {
       BOOST_LOG(error) << "Couldn't create virtual gamepad "sv << nr << " ["sv << util::hex(status).to_string_view() << ']';
       return -1;
     }
+    BOOST_LOG(info) << "Gamepad "sv << nr << " will be "sv << display_name(choice->profile) << " ("sv << choice->reason << ')';
 
     auto &slot = impl->slots[nr];
     slot.profile = choice->profile;
@@ -1067,6 +1117,7 @@ namespace platf::vgamepad {
   }
 
   std::vector<supported_gamepad_t> context_t::supported_gamepads() const {
+    std::lock_guard lock {impl->mutex};
     return vgamepad::supported_gamepads(impl->available_profiles);
   }
 }  // namespace platf::vgamepad
