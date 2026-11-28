@@ -255,12 +255,14 @@ namespace platf::vgamepad {
   }  // namespace testing
 
   /**
-   * @brief Check whether a configured `gamepad` option can expose a touchpad.
+   * @brief Check whether a configured `gamepad` option can use controller touch, motion and battery events.
+   *
+   * These share one client capability flag (`platform_caps::controller_touch`).
    *
    * @param configured Configured `gamepad` option.
-   * @return True for `auto` and for profiles with a touchpad.
+   * @return True for `auto` and for profiles with a touchpad or motion sensors.
    */
-  bool configured_gamepad_has_touchpad(std::string_view configured);
+  bool configured_gamepad_has_controller_extensions(std::string_view configured);
 
   /**
    * @brief Gamepad choices for the web UI and option validation.

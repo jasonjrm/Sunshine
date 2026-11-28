@@ -107,15 +107,15 @@ TEST(VgamepadProfileTest, ReportsNoProfileWhenTheDriverOffersNone) {
   EXPECT_FALSE(platf::vgamepad::select_profile("auto", metadata, true, true, 0).has_value());
 }
 
-TEST(VgamepadProfileTest, KnowsWhichConfiguredProfilesHaveATouchpad) {
-  using platf::vgamepad::configured_gamepad_has_touchpad;
-  EXPECT_TRUE(configured_gamepad_has_touchpad("auto"));
-  EXPECT_TRUE(configured_gamepad_has_touchpad("ds5"));
-  EXPECT_TRUE(configured_gamepad_has_touchpad("ds4"));
-  EXPECT_FALSE(configured_gamepad_has_touchpad("xseries"));
-  EXPECT_FALSE(configured_gamepad_has_touchpad("x360"));
-  EXPECT_FALSE(configured_gamepad_has_touchpad("switch"));
-  EXPECT_FALSE(configured_gamepad_has_touchpad("generic"));
+TEST(VgamepadProfileTest, KnowsWhichConfiguredProfilesUseControllerExtensions) {
+  using platf::vgamepad::configured_gamepad_has_controller_extensions;
+  EXPECT_TRUE(configured_gamepad_has_controller_extensions("auto"));
+  EXPECT_TRUE(configured_gamepad_has_controller_extensions("ds5"));
+  EXPECT_TRUE(configured_gamepad_has_controller_extensions("ds4"));
+  EXPECT_TRUE(configured_gamepad_has_controller_extensions("switch"));  // motion without a touchpad
+  EXPECT_FALSE(configured_gamepad_has_controller_extensions("xseries"));
+  EXPECT_FALSE(configured_gamepad_has_controller_extensions("x360"));
+  EXPECT_FALSE(configured_gamepad_has_controller_extensions("generic"));
 }
 
 TEST(VgamepadProfileTest, ListsGamepadChoicesByDriverAvailability) {

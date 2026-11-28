@@ -17,6 +17,7 @@
 #include <Windows.h>
 
 // standard includes
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <optional>
@@ -52,6 +53,7 @@ namespace platf {
    */
   struct input_raw_t {
     std::unique_ptr<vgamepad::context_t> vgamepad;  ///< libvirtualgamepad driver context; null when gamepads are off or the driver is missing.
+    std::chrono::steady_clock::time_point last_vgamepad_attempt {};  ///< Last attempt to open the driver, for retrying a late install.
 
     decltype(CreateSyntheticPointerDevice) *fnCreateSyntheticPointerDevice;  ///< Fn create synthetic pointer device.
     decltype(InjectSyntheticPointerInput) *fnInjectSyntheticPointerInput;  ///< Fn inject synthetic pointer input.
@@ -67,16 +69,35 @@ namespace platf {
     return config::input.controller && config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE;
   }
 
+  /**
+   * @brief Open the gamepad driver if it isn't open yet, at most every few seconds.
+   *
+   * The driver may be installed or started after Sunshine, so a missing driver is retried when a
+   * controller arrives rather than only at startup.
+   *
+   * @param raw Global input state.
+   * @return True when the driver context is open.
+   */
+  bool ensure_vgamepad(input_raw_t &raw) {
+    if (raw.vgamepad || !gamepads_enabled()) {
+      return static_cast<bool>(raw.vgamepad);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (raw.last_vgamepad_attempt != std::chrono::steady_clock::time_point {} && now - raw.last_vgamepad_attempt < 5s) {
+      return false;
+    }
+    raw.last_vgamepad_attempt = now;
+    raw.vgamepad = vgamepad::context_t::create();
+    if (!raw.vgamepad) {
+      BOOST_LOG(warning) << "The libvirtualgamepad driver is not installed; gamepads are unavailable"sv;
+    }
+    return static_cast<bool>(raw.vgamepad);
+  }
+
   input_t input() {
     input_t result {new input_raw_t {}};
     auto &raw = *(input_raw_t *) result.get();
-
-    if (gamepads_enabled()) {
-      raw.vgamepad = vgamepad::context_t::create();
-      if (!raw.vgamepad) {
-        BOOST_LOG(warning) << "The libvirtualgamepad driver is not installed; gamepads are unavailable"sv;
-      }
-    }
+    ensure_vgamepad(raw);
 
     // Get pointers to virtual touch/pen input functions (Win10 1809+)
     raw.fnCreateSyntheticPointerDevice = (decltype(CreateSyntheticPointerDevice) *) GetProcAddress(GetModuleHandleA("user32.dll"), "CreateSyntheticPointerDevice");
@@ -803,7 +824,7 @@ namespace platf {
 
   int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
     auto raw = (input_raw_t *) input.get();
-    if (!raw->vgamepad) {
+    if (!ensure_vgamepad(*raw)) {
       return -1;
     }
     return raw->vgamepad->alloc(id, metadata, std::move(feedback_queue));
@@ -852,7 +873,8 @@ namespace platf {
   }
 
   std::vector<supported_gamepad_t> &supported_gamepads(input_t *input) {
-    static std::vector<supported_gamepad_t> gps;
+    // Per thread: config parsing and the input thread can ask concurrently, and callers hold the reference.
+    thread_local std::vector<supported_gamepad_t> gps;
     if (!input || !input->get()) {
       // Every profile name, for validating the "gamepad" option before input starts.
       gps = vgamepad::supported_gamepads(std::nullopt);
@@ -877,8 +899,8 @@ namespace platf {
   platform_caps::caps_t get_capabilities() {
     platform_caps::caps_t caps = 0;
 
-    // Controller touchpad and motion need the driver and a profile that has a touchpad.
-    if (gamepads_enabled() && vgamepad::configured_gamepad_has_touchpad(config::input.gamepad) && vgamepad::driver_available()) {
+    // One flag covers controller touch, motion and battery: it needs the driver and a profile with a touchpad or motion.
+    if (gamepads_enabled() && vgamepad::configured_gamepad_has_controller_extensions(config::input.gamepad) && vgamepad::driver_available()) {
       caps |= platform_caps::controller_touch;
     }
 
