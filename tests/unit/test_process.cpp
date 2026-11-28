@@ -13,6 +13,7 @@
 #include <optional>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 // lib includes
 #include <boost/process/v1.hpp>
@@ -169,6 +170,35 @@ TEST(ProcessTest, PrepLaunchErrorsAbortDesktopLaunch) {
 
   EXPECT_EQ(process.execute(42, std::make_shared<rtsp_stream::launch_session_t>()), -1);
   EXPECT_EQ(process.running(), 0);
+}
+
+TEST(ProcessTest, AnnouncesAStoppedAppOnlyWhenItIsStopped) {
+  proc::ctx_t app {};
+  app.id = "7";
+  app.name = "Desktop";
+  app.working_dir = SUNSHINE_SOURCE_DIR;
+  boost::process::v1::environment env = boost::this_process::environment();
+  proc::proc_t process(std::move(env), {std::move(app)});
+  std::vector<std::string> stopped;
+  proc::proc_t::set_stopped_notifier_for_testing([&stopped](const std::string &name) {
+    stopped.push_back(name);
+  });
+  const auto cleanup = util::fail_guard([&process]() {
+    process.terminate(false);
+    proc::proc_t::set_stopped_notifier_for_testing({});
+  });
+
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  EXPECT_TRUE(stopped.empty()) << "replacing the running app is not a stop";
+
+  process.terminate(false);
+  EXPECT_TRUE(stopped.empty()) << "shutting down is not a stop";
+
+  ASSERT_EQ(process.execute(7, std::make_shared<rtsp_stream::launch_session_t>()), 0);
+  process.terminate();
+  ASSERT_EQ(stopped.size(), 1u);
+  EXPECT_EQ(stopped.front(), "Desktop");
 }
 
 #ifdef _WIN32

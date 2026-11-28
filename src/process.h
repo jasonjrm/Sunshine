@@ -13,6 +13,7 @@
 #endif
 
 // standard includes
+#include <functional>
 #include <optional>
 #include <unordered_map>
 
@@ -146,8 +147,12 @@ namespace proc {
     std::string get_last_run_app_name();
     /**
      * @brief Terminate the launched application process.
+     *
+     * @param notify_stopped Show the "Application Stopped" notification. Off when Sunshine shuts down or
+     *                       clears the previous app before launching the next, where nothing was stopped
+     *                       by the user or by the app itself.
      */
-    void terminate();
+    void terminate(bool notify_stopped = true);
 
     /**
      * @brief Update the cached app list and environment without disturbing running process state.
@@ -161,6 +166,13 @@ namespace proc {
     void update_apps_and_env(proc_t &&other);
 
 #ifdef SUNSHINE_TESTS
+    /**
+     * @brief Replace the "Application Stopped" notification with a callback (strictly for unit tests).
+     *
+     * @param notifier Receives the stopped app's name; an empty function restores the tray notification.
+     */
+    static void set_stopped_notifier_for_testing(std::function<void(const std::string &)> notifier);
+
     /**
      * @brief Get the current process environment (strictly for unit tests).
      */

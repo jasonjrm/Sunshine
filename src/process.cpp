@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -59,7 +60,7 @@ namespace proc {
      * @brief Destroy the process subsystem deinitializer.
      */
     ~deinit_t() {
-      proc.terminate();
+      proc.terminate(false);  // Shutting down: the app isn't being stopped by the user.
     }
   };
 
@@ -213,8 +214,8 @@ namespace proc {
   }
 
   int proc_t::execute(int app_id, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
-    // Ensure starting from a clean slate
-    terminate();
+    // Ensure starting from a clean slate. Replacing the previous app isn't worth a "stopped" notification.
+    terminate(false);
 
     auto iter = std::find_if(_apps.begin(), _apps.end(), [&app_id](const auto app) {
       return app.id == std::to_string(app_id);
@@ -273,7 +274,7 @@ namespace proc {
     std::error_code ec;
     // Executed when returning from function
     auto fg = util::fail_guard([this]() {
-      terminate();
+      terminate(false);  // A launch that failed never ran, so don't announce it stopped.
     });
 
     for (; _app_prep_it != std::end(_app.prep_cmds); ++_app_prep_it) {
@@ -368,7 +369,40 @@ namespace proc {
     return 0;
   }
 
-  void proc_t::terminate() {
+  namespace {
+    /**
+     * @brief Test override for the "Application Stopped" notification.
+     *
+     * @return The override slot; empty in production.
+     */
+    std::function<void(const std::string &)> &stopped_notifier_override() {
+      static std::function<void(const std::string &)> notifier;
+      return notifier;
+    }
+
+    /**
+     * @brief Announce that an application stopped.
+     *
+     * @param app_name Name of the stopped application.
+     */
+    void notify_app_stopped(const std::string &app_name) {
+      if (const auto &notifier = stopped_notifier_override()) {
+        notifier(app_name);
+        return;
+      }
+#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+      system_tray::update_tray_stopped(app_name);
+#endif
+    }
+  }  // namespace
+
+#ifdef SUNSHINE_TESTS
+  void proc_t::set_stopped_notifier_for_testing(std::function<void(const std::string &)> notifier) {
+    stopped_notifier_override() = std::move(notifier);
+  }
+#endif
+
+  void proc_t::terminate(const bool notify_stopped) {
     input::terminate_gamepads();
     std::error_code ec;
     placebo = false;
@@ -406,12 +440,11 @@ namespace proc {
 
     bool has_run = _app_id > 0;
 
-    // Only show the Stopped notification if we actually have an app to stop
-    // Since terminate() is always run when a new app has started
-    if (proc::proc.get_last_run_app_name().length() > 0 && has_run) {
-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-      system_tray::update_tray_stopped(proc::proc.get_last_run_app_name());
-#endif
+    // Only act if we actually had an app to stop, since terminate() also runs before every launch.
+    if (const auto app_name = get_last_run_app_name(); app_name.length() > 0 && has_run) {
+      if (notify_stopped) {
+        notify_app_stopped(app_name);
+      }
 
       display_device::revert_configuration();
     }
