@@ -21,12 +21,6 @@ async function mountHome(platform, { gamepadDriver = 'vgamepad', permissions = [
     if (url === './api/logs') {
       return { text: async () => '' }
     }
-    if (url === 'https://api.github.com/repos/SunshineStream/Sunshine/releases/latest') {
-      return { json: async () => ({ tag_name: 'v2026.927.1200' }) }
-    }
-    if (url === 'https://api.github.com/repos/SunshineStream/Sunshine/releases') {
-      return { json: async () => [{ tag_name: 'v2026.927.1200', prerelease: true }] }
-    }
     throw new Error(`Unexpected fetch: ${url}`)
   }))
 
@@ -70,6 +64,18 @@ describe('home notices', () => {
     const requestedUrls = fetch.mock.calls.map(([url]) => url)
     expect(requestedUrls.some(url => url.includes('virtual-input'))).toBe(false)
     expect(wrapper.find('.alert.my-4').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows the installed version without contacting any remote release service', async () => {
+    const wrapper = await mountHome('windows')
+
+    const requestedUrls = fetch.mock.calls.map(([url]) => url)
+    expect(requestedUrls).toEqual(['./api/config', './api/permissions', './api/logs'])
+    expect(requestedUrls.some(url => /api\.github\.com|lizardbyte\.dev/.test(url))).toBe(false)
+    expect(wrapper.text()).toContain('Version 2026.927.1200')
+    expect(wrapper.text()).not.toContain('index.new_stable')
+    expect(wrapper.text()).not.toContain('index.loading_latest')
     wrapper.unmount()
   })
 })

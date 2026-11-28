@@ -34,7 +34,6 @@ describe('configuration accessibility', () => {
         platform: 'windows',
         config: {
           global_prep_cmd: [{ do: 'start', elevated: false, undo: 'stop' }],
-          notify_pre_releases: false,
           system_tray: true,
         },
       },

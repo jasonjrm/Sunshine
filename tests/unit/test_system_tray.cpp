@@ -86,28 +86,24 @@ namespace {
     EXPECT_STREQ(tray_data.menu[1].text, "-");
     EXPECT_EQ(tray_data.menu[1].cb, nullptr);
 
-    EXPECT_STREQ(tray_data.menu[2].text, "Donate");
-    ASSERT_NE(tray_data.menu[2].submenu, nullptr);
-    EXPECT_STREQ(tray_data.menu[2].submenu[0].text, "GitHub Sponsors");
-    EXPECT_STREQ(tray_data.menu[2].submenu[1].text, "Patreon");
-    EXPECT_STREQ(tray_data.menu[2].submenu[2].text, "PayPal");
-    EXPECT_EQ(tray_data.menu[2].submenu[3].text, nullptr);
-    EXPECT_STREQ(tray_data.menu[3].text, "-");
   #ifdef _WIN32
-    EXPECT_STREQ(tray_data.menu[4].text, "Reset Display Device Config");
+    EXPECT_STREQ(tray_data.menu[2].text, "Reset Display Device Config");
+    EXPECT_NE(tray_data.menu[2].cb, nullptr);
+    EXPECT_STREQ(tray_data.menu[3].text, "Restart");
+    EXPECT_NE(tray_data.menu[3].cb, nullptr);
+    EXPECT_STREQ(tray_data.menu[4].text, "Quit");
     EXPECT_NE(tray_data.menu[4].cb, nullptr);
-    EXPECT_STREQ(tray_data.menu[5].text, "Restart");
-    EXPECT_NE(tray_data.menu[5].cb, nullptr);
-    EXPECT_STREQ(tray_data.menu[6].text, "Quit");
-    EXPECT_NE(tray_data.menu[6].cb, nullptr);
-    EXPECT_EQ(tray_data.menu[7].text, nullptr);
+    EXPECT_EQ(tray_data.menu[5].text, nullptr);
   #else
-    EXPECT_STREQ(tray_data.menu[4].text, "Restart");
-    EXPECT_NE(tray_data.menu[4].cb, nullptr);
-    EXPECT_STREQ(tray_data.menu[5].text, "Quit");
-    EXPECT_NE(tray_data.menu[5].cb, nullptr);
-    EXPECT_EQ(tray_data.menu[6].text, nullptr);
+    EXPECT_STREQ(tray_data.menu[2].text, "Restart");
+    EXPECT_NE(tray_data.menu[2].cb, nullptr);
+    EXPECT_STREQ(tray_data.menu[3].text, "Quit");
+    EXPECT_NE(tray_data.menu[3].cb, nullptr);
+    EXPECT_EQ(tray_data.menu[4].text, nullptr);
   #endif
+    for (int i = 0; tray_data.menu[i].text; ++i) {
+      EXPECT_EQ(tray_data.menu[i].submenu, nullptr) << "no submenus (the Donate submenu was removed)";
+    }
   }
 
   /**
