@@ -29,6 +29,7 @@ namespace platf::audio::tests {
   int initialize_audio_control(const std::function<std::remove_pointer_t<decltype(&CoCreateInstance)>> &create_instance);
   std::optional<sink_t> configured_sink_info();
   int set_external_sink(const std::string &sink);
+  bool com_is_available(HRESULT status);
   bool sink_device_available(const std::string &sink, IMMDeviceEnumerator *device_enum);
   bool microphone_available(const std::string &assigned_sink, const std::string &configured_sink, IMMDeviceEnumerator *device_enum);
   bool capture_follows_default_device(IMMDeviceEnumerator *device_enum, IMMDevice *capture_device);
@@ -295,6 +296,16 @@ TEST(WindowsAudioTest, PreservesVirtualSpeakerFormatPreferenceAndChannelMasks) {
     }
   }
   EXPECT_TRUE(platf::audio::tests::virtual_sink_waveformats(4).empty());
+}
+
+TEST(WindowsAudioTest, AcceptsUsableComInitializationResults) {
+  EXPECT_TRUE(platf::audio::tests::com_is_available(S_OK));
+  EXPECT_TRUE(platf::audio::tests::com_is_available(S_FALSE));
+  EXPECT_TRUE(platf::audio::tests::com_is_available(RPC_E_CHANGED_MODE));
+}
+
+TEST(WindowsAudioTest, RejectsFailedComInitializationResult) {
+  EXPECT_FALSE(platf::audio::tests::com_is_available(E_FAIL));
 }
 
 TEST(WindowsAudioTest, AssignedSinkTakesPriorityOverConfiguredSink) {
