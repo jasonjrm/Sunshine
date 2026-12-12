@@ -9,11 +9,26 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <system_error>
 #include <vector>
 
+// lib includes
+#include <lizardbyte/common/env.h>
+
+#ifdef _WIN32
+  // lib includes
+  #include <boost/process/v1/windows.hpp>
+#endif
+
 // local includes
+#include <src/compat/boost_process.h>
 #include <src/platform/common.h>
 #include <src/utility.h>
 #include <src/video.h>
@@ -142,28 +157,6 @@ namespace test_utils::software_encode {
   }
 
   /**
-   * @brief Open a low-delay FFmpeg decoder.
-   *
-   * @param codec_id Codec to decode.
-   * @return Open decoder context, or an empty context on failure.
-   */
-  inline video::avcodec_ctx_t open_low_delay_decoder(AVCodecID codec_id) {
-    const auto decoder = avcodec_find_decoder(codec_id);
-    if (!decoder) {
-      return {};
-    }
-    video::avcodec_ctx_t context {avcodec_alloc_context3(decoder)};
-    if (!context) {
-      return {};
-    }
-    context->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    if (avcodec_open2(context.get(), decoder, nullptr) != 0) {
-      return {};
-    }
-    return context;
-  }
-
-  /**
    * @brief BGRA frame owning its pixels, ready to pass to an encode session's `convert`.
    */
   class bgra_frame_t {
@@ -223,24 +216,74 @@ namespace test_utils::software_encode {
   }
 
   /**
-   * @brief Send an encoded packet to an FFmpeg decoder.
-   *
-   * @param decoder Open decoder context.
-   * @param packet Encoded packet produced by an encode session.
-   * @return Result of `avcodec_send_packet`, or a negative FFmpeg error if the packet could not be allocated.
+   * @brief Frames reported by an external FFmpeg decoder.
    */
-  inline int send_packet_to_decoder(AVCodecContext *decoder, video::packet_raw_t &packet) {
-    auto *av_packet = av_packet_alloc();
-    if (!av_packet) {
-      return AVERROR(ENOMEM);
+  struct decoded_stream_t {
+    int exit_code = -1;  ///< FFmpeg exit status, or -1 when it could not run.
+    std::size_t frames = 0;  ///< Number of decoded frames.
+    std::string log;  ///< Complete FFmpeg log, for failure messages.
+  };
+
+  /**
+   * @brief Find the FFmpeg executable that decodes test streams.
+   *
+   * Sunshine links an encoder-only FFmpeg, so tests decode in a separate FFmpeg process. The
+   * `SUNSHINE_TEST_FFMPEG_EXECUTABLE` environment variable replaces the path configured at build time.
+   *
+   * @return FFmpeg executable, empty when none is configured.
+   */
+  inline std::filesystem::path test_ffmpeg_executable() {
+    if (auto override_path = lizardbyte::common::get_env("SUNSHINE_TEST_FFMPEG_EXECUTABLE"); !override_path.empty()) {
+      return override_path;
     }
-    auto release = util::fail_guard([&av_packet] {
-      av_packet_free(&av_packet);
-    });
-    if (auto status = av_new_packet(av_packet, static_cast<int>(packet.data_size()))) {
-      return status;
+    return SUNSHINE_TEST_FFMPEG_EXECUTABLE;
+  }
+
+  /**
+   * @brief Decode a raw elementary stream in a separate FFmpeg process and count its frames.
+   *
+   * The `showinfo` filter logs one line per decoded frame.
+   *
+   * @param ffmpeg FFmpeg executable.
+   * @param stream Raw elementary stream to decode.
+   * @param demuxer FFmpeg demuxer for the stream, such as `mpegvideo`.
+   * @param log_path File that receives FFmpeg's log.
+   * @return Exit status, decoded frame count, and the complete log.
+   */
+  inline decoded_stream_t decode_with_ffmpeg(const std::filesystem::path &ffmpeg, const std::filesystem::path &stream, const std::string &demuxer, const std::filesystem::path &log_path) {
+    namespace bp = boost::process::v1;
+
+    decoded_stream_t result;
+    std::error_code ec;
+    bp::child child(
+      ffmpeg.string(),
+      bp::args({"-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-f", demuxer, "-i", stream.string(), "-vf", "showinfo", "-f", "null", "-"}),
+      bp::std_out > bp::null,
+      bp::std_err > log_path.string(),
+#ifdef _WIN32
+      bp::windows::create_no_window,
+#endif
+      ec
+    );
+    if (ec) {
+      result.log = "Could not start FFmpeg: " + ec.message();
+      return result;
     }
-    std::copy_n(packet.data(), packet.data_size(), av_packet->data);
-    return avcodec_send_packet(decoder, av_packet);
+    child.wait(ec);
+    result.exit_code = ec ? -1 : child.exit_code();
+
+    std::ifstream log_file(log_path);
+    std::stringstream log;
+    log << log_file.rdbuf();
+    result.log = log.str();
+
+    const std::regex frame_line(R"(\] n: *[0-9]+ )");
+    std::istringstream lines(result.log);
+    for (std::string line; std::getline(lines, line);) {
+      if (std::regex_search(line, frame_line)) {
+        ++result.frames;
+      }
+    }
+    return result;
   }
 }  // namespace test_utils::software_encode

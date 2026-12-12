@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -165,17 +167,13 @@ TEST(VideoBitrateChangeTest, AvcodecSessionChangesBitrateWithAKeyFrame) {
   auto session = test_utils::software_encode::make_software_session(display, config);
   ASSERT_TRUE(session);
 
-  auto decode_context = test_utils::software_encode::open_low_delay_decoder(AV_CODEC_ID_MPEG2VIDEO);
-  ASSERT_TRUE(decode_context);
-  video::avcodec_frame_t decoded {av_frame_alloc()};
-  ASSERT_TRUE(decoded);
-  int decoded_frames = 0;
-  const auto receive = [&] {
-    while (avcodec_receive_frame(decode_context.get(), decoded.get()) == 0) {
-      ++decoded_frames;
-      av_frame_unref(decoded.get());
-    }
-  };
+  const auto ffmpeg = test_utils::software_encode::test_ffmpeg_executable();
+  ASSERT_FALSE(ffmpeg.empty()) << "Set SUNSHINE_TEST_FFMPEG_EXECUTABLE to an FFmpeg executable with an MPEG-2 decoder";
+  ASSERT_TRUE(std::filesystem::is_regular_file(ffmpeg)) << "FFmpeg executable not found: " << ffmpeg.string();
+  const auto stream_path = std::filesystem::path {SUNSHINE_TEST_BIN_DIR} / "bitrate_change.m2v";
+  const auto log_path = std::filesystem::path {SUNSHINE_TEST_BIN_DIR} / "bitrate_change.log";
+  std::ofstream stream_file(stream_path, std::ios::binary | std::ios::trunc);
+  ASSERT_TRUE(stream_file) << stream_path.string();
 
   auto mailbox = std::make_shared<safe::mail_raw_t>();
   auto packets = mailbox->queue<video::packet_t>("video");
@@ -193,14 +191,17 @@ TEST(VideoBitrateChangeTest, AvcodecSessionChangesBitrateWithAKeyFrame) {
       ASSERT_TRUE(packet);
       ASSERT_GT(packet->data_size(), 0);
       idr_frames.push_back(packet->is_idr());
-      ASSERT_EQ(test_utils::software_encode::send_packet_to_decoder(decode_context.get(), *packet), 0);
-      receive();
+      stream_file.write(reinterpret_cast<const char *>(packet->data()), static_cast<std::streamsize>(packet->data_size()));
+      ASSERT_TRUE(stream_file);
     }
   }
-  ASSERT_EQ(avcodec_send_packet(decode_context.get(), nullptr), 0);
-  receive();
+  stream_file.close();
 
   ASSERT_EQ(idr_frames.size(), 6);
   EXPECT_EQ(idr_frames, (std::vector {true, false, false, true, false, false}));
-  EXPECT_EQ(decoded_frames, 6);
+
+  // Every frame, including those after the rebuild, decodes in a separate FFmpeg process.
+  const auto decoded = test_utils::software_encode::decode_with_ffmpeg(ffmpeg, stream_path, "mpegvideo", log_path);
+  ASSERT_EQ(decoded.exit_code, 0) << decoded.log;
+  EXPECT_EQ(decoded.frames, 6u) << decoded.log;
 }
