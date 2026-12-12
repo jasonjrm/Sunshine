@@ -5,7 +5,6 @@
 #pragma once
 
 // standard includes
-#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -30,7 +29,6 @@
 // local includes
 #include <src/compat/boost_process.h>
 #include <src/platform/common.h>
-#include <src/utility.h>
 #include <src/video.h>
 
 namespace video {
