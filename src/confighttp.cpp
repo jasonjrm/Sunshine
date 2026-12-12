@@ -1210,7 +1210,7 @@ namespace confighttp {
       const std::string session_id = input_tree.value("session_id", "");
 
       if (session_id.empty()) {
-        bad_request(response, request, "Missing session_id");
+        bad_request(response, "Missing session_id");
         return;
       }
 
@@ -1218,7 +1218,7 @@ namespace confighttp {
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "DisconnectSession: "sv << e.what();
-      bad_request(response, request, e.what());
+      bad_request(response, e.what());
     }
   }
 
