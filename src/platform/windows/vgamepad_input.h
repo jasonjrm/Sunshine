@@ -40,8 +40,20 @@ namespace platf::vgamepad {
   std::optional<lvg::profile> profile_for_name(std::string_view name);
 
   /**
+   * @brief Map a client-reported controller model to a driver profile.
+   *
+   * The model must belong to the reported family, so a client cannot pair a PlayStation model
+   * with the Xbox family. Xbox 360 maps to Xbox Series because VHF cannot create an XUSB device.
+   *
+   * @param metadata Controller family and model reported by the client.
+   * @return Driver profile, or no value when the client reported no model or a mismatched one.
+   */
+  std::optional<lvg::profile> profile_for_model(const gamepad_arrival_t &metadata);
+
+  /**
    * @brief Choose the driver profile for a gamepad.
    *
+   * Automatic selection prefers the client-reported model, then the controller family.
    * When the preferred profile is missing from the driver, the closest available one is used
    * (DualSense and DualShock 4 for each other, Xbox Series and Xbox One for each other), then
    * Xbox Series, Xbox One, or any profile the driver has.

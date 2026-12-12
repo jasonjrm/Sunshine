@@ -75,6 +75,48 @@ TEST(VgamepadProfileTest, AutoSelectsByClientReportedType) {
   EXPECT_EQ(auto_profile(LI_CTYPE_UNKNOWN), lvg::profile::xbox_series);
 }
 
+TEST(VgamepadProfileTest, MapsClientReportedModelsToDriverProfiles) {
+  using platf::gamepad_model_t;
+  using platf::vgamepad::profile_for_model;
+  const auto model = [](const std::uint8_t type, const gamepad_model_t reported) {
+    return profile_for_model(platf::gamepad_arrival_t {type, 0, 0, reported});
+  };
+  EXPECT_EQ(model(LI_CTYPE_XBOX, gamepad_model_t::xbox_360), lvg::profile::xbox_series);
+  EXPECT_EQ(model(LI_CTYPE_XBOX, gamepad_model_t::xbox_one), lvg::profile::xbox_one);
+  EXPECT_EQ(model(LI_CTYPE_XBOX, gamepad_model_t::xbox_series), lvg::profile::xbox_series);
+  EXPECT_EQ(model(LI_CTYPE_PS, gamepad_model_t::dualshock4), lvg::profile::dualshock_4);
+  EXPECT_EQ(model(LI_CTYPE_PS, gamepad_model_t::dualsense), lvg::profile::dualsense);
+  EXPECT_EQ(model(LI_CTYPE_NINTENDO, gamepad_model_t::switch_pro), lvg::profile::switch_pro);
+  EXPECT_FALSE(model(LI_CTYPE_PS, gamepad_model_t::unspecified).has_value());
+  EXPECT_FALSE(model(LI_CTYPE_XBOX, gamepad_model_t::dualshock4).has_value());
+  EXPECT_FALSE(model(LI_CTYPE_PS, gamepad_model_t::xbox_one).has_value());
+  EXPECT_FALSE(model(LI_CTYPE_PS, gamepad_model_t::switch_pro).has_value());
+  EXPECT_FALSE(model(LI_CTYPE_NINTENDO, gamepad_model_t::dualsense).has_value());
+  EXPECT_FALSE(model(LI_CTYPE_UNKNOWN, static_cast<gamepad_model_t>(15)).has_value());
+}
+
+TEST(VgamepadProfileTest, AutoPrefersTheClientReportedModelOverItsFamily) {
+  const platf::gamepad_arrival_t dualshock {LI_CTYPE_PS, 0, 0, platf::gamepad_model_t::dualshock4};
+  const auto choice = platf::vgamepad::select_profile("auto", dualshock, true, true, all_profiles);
+  ASSERT_TRUE(choice.has_value());
+  EXPECT_EQ(choice->profile, lvg::profile::dualshock_4);
+  EXPECT_EQ(choice->reason, "auto-selected by client-reported model");
+
+  const platf::gamepad_arrival_t xbox_one {LI_CTYPE_XBOX, 0, 0, platf::gamepad_model_t::xbox_one};
+  EXPECT_EQ(platf::vgamepad::select_profile("auto", xbox_one, true, true, all_profiles)->profile, lvg::profile::xbox_one);
+
+  // A model from another family is ignored and the family decides.
+  const platf::gamepad_arrival_t mismatched {LI_CTYPE_PS, 0, 0, platf::gamepad_model_t::xbox_one};
+  EXPECT_EQ(platf::vgamepad::select_profile("auto", mismatched, true, true, all_profiles)->profile, lvg::profile::dualsense);
+
+  // A manual selection still wins over the reported model.
+  EXPECT_EQ(platf::vgamepad::select_profile("ds5", dualshock, true, true, all_profiles)->profile, lvg::profile::dualsense);
+
+  // A matched model the driver lacks falls back to its closest sibling.
+  const auto dualsense_only = lvg::profile_bit(lvg::profile::dualsense);
+  EXPECT_EQ(platf::vgamepad::select_profile("auto", dualshock, true, true, dualsense_only)->profile, lvg::profile::dualsense);
+}
+
 TEST(VgamepadProfileTest, AutoSelectsDualSenseForUnknownControllersWithSensors) {
   EXPECT_EQ(auto_profile(LI_CTYPE_UNKNOWN, LI_CCAP_GYRO), lvg::profile::dualsense);
   EXPECT_EQ(auto_profile(LI_CTYPE_UNKNOWN, LI_CCAP_TOUCHPAD), lvg::profile::dualsense);

@@ -223,6 +223,24 @@ namespace platf::vgamepad {
     return std::nullopt;
   }
 
+  std::optional<lvg::profile> profile_for_model(const gamepad_arrival_t &metadata) {
+    switch (metadata.model) {
+      case gamepad_model_t::xbox_360:
+      case gamepad_model_t::xbox_series:
+        return metadata.type == LI_CTYPE_XBOX ? std::optional {lvg::profile::xbox_series} : std::nullopt;
+      case gamepad_model_t::xbox_one:
+        return metadata.type == LI_CTYPE_XBOX ? std::optional {lvg::profile::xbox_one} : std::nullopt;
+      case gamepad_model_t::dualshock4:
+        return metadata.type == LI_CTYPE_PS ? std::optional {lvg::profile::dualshock_4} : std::nullopt;
+      case gamepad_model_t::dualsense:
+        return metadata.type == LI_CTYPE_PS ? std::optional {lvg::profile::dualsense} : std::nullopt;
+      case gamepad_model_t::switch_pro:
+        return metadata.type == LI_CTYPE_NINTENDO ? std::optional {lvg::profile::switch_pro} : std::nullopt;
+      default:
+        return std::nullopt;
+    }
+  }
+
   std::optional<profile_choice_t> select_profile(const std::string_view configured, const gamepad_arrival_t &metadata, const bool motion_as_ds4, const bool touchpad_as_ds4, const lvg::profile_mask_t available) {
     profile_choice_t choice {lvg::profile::xbox_series, "default"sv};
 
@@ -232,6 +250,8 @@ namespace platf::vgamepad {
       } else {
         choice = {lvg::profile::xbox_series, "configured profile is not supported by the driver"sv};
       }
+    } else if (const auto model = profile_for_model(metadata)) {
+      choice = {*model, "auto-selected by client-reported model"sv};
     } else if (metadata.type == LI_CTYPE_PS) {
       choice = {lvg::profile::dualsense, "auto-selected by client-reported type"sv};
     } else if (metadata.type == LI_CTYPE_NINTENDO) {
