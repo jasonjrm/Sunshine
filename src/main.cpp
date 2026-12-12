@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 
 // platform includes
 #ifdef __APPLE__
@@ -285,6 +286,10 @@ int main(int argc, char *argv[]) {
   // otherwise people could theoretically end up without display output.
   // It also should be destroyed before forced shutdown to expedite the cleanup.
   auto display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
+  // The signal handlers revert the display on their own thread while main() may be returning, so both
+  // sides reset the guard under this lock: main() then waits for an in-flight revert instead of exiting
+  // (and tearing down logging) underneath it.
+  std::mutex display_device_deinit_mutex;
   if (!display_device_deinit_guard) {
     BOOST_LOG(error) << "Display device session failed to initialize"sv;
   }
@@ -381,7 +386,7 @@ int main(int argc, char *argv[]) {
 
   // Create signal handler after logging has been initialized
   auto shutdown_event = mail::man->event<bool>(mail::shutdown);
-  on_signal(SIGINT, [&force_shutdown, &display_device_deinit_guard, shutdown_event]() {
+  on_signal(SIGINT, [&force_shutdown, &display_device_deinit_guard, &display_device_deinit_mutex, shutdown_event]() {
     BOOST_LOG(info) << "Interrupt handler called"sv;
 
     auto task = []() {
@@ -398,10 +403,11 @@ int main(int argc, char *argv[]) {
       system_tray::end_tray();
     }
 
+    std::scoped_lock lock {display_device_deinit_mutex};
     display_device_deinit_guard = nullptr;
   });
 
-  on_signal(SIGTERM, [&force_shutdown, &display_device_deinit_guard, shutdown_event]() {
+  on_signal(SIGTERM, [&force_shutdown, &display_device_deinit_guard, &display_device_deinit_mutex, shutdown_event]() {
     BOOST_LOG(info) << "Terminate handler called"sv;
 
     auto task = []() {
@@ -418,6 +424,7 @@ int main(int argc, char *argv[]) {
       system_tray::end_tray();
     }
 
+    std::scoped_lock lock {display_device_deinit_mutex};
     display_device_deinit_guard = nullptr;
   });
 
@@ -566,6 +573,12 @@ int main(int argc, char *argv[]) {
     nvprefs_instance.unload();
   }
 #endif
+
+  {
+    // Wait for a signal handler that is still reverting the display, then revert here if none did.
+    std::scoped_lock lock {display_device_deinit_mutex};
+    display_device_deinit_guard = nullptr;
+  }
 
   return lifetime::desired_exit_code;
 }
