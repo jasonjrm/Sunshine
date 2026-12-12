@@ -6,6 +6,7 @@
 #include <csignal>
 #include <format>
 #include <iostream>
+#include <string_view>
 #include <thread>
 
 // local includes
@@ -105,7 +106,9 @@ namespace lifetime {
 void log_publisher_data() {
   BOOST_LOG(info) << "Package Publisher: "sv << SUNSHINE_PUBLISHER_NAME;
   BOOST_LOG(info) << "Publisher Website: "sv << SUNSHINE_PUBLISHER_WEBSITE;
-  BOOST_LOG(info) << "Get support: "sv << SUNSHINE_PUBLISHER_ISSUE_URL;
+  if (constexpr std::string_view issue_url {SUNSHINE_PUBLISHER_ISSUE_URL}; !issue_url.empty()) {
+    BOOST_LOG(info) << "Get support: "sv << issue_url;
+  }
 }
 
 #ifdef _WIN32
