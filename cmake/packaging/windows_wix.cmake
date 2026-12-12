@@ -19,16 +19,43 @@ set(WIX_BUILD_DIRECTORY "${CPACK_PACKAGE_DIRECTORY}/_CPack_Packages/win64/WIX")
 set(WIX_TOOL_PATH "${CMAKE_BINARY_DIR}/.wix")
 file(MAKE_DIRECTORY ${WIX_TOOL_PATH})
 
-# Install WiX locally using dotnet
-execute_process(
-        COMMAND ${DOTNET_EXECUTABLE} tool install --tool-path ${WIX_TOOL_PATH} wix --version ${WIX_VERSION}
-        ERROR_VARIABLE WIX_INSTALL_OUTPUT
-        RESULT_VARIABLE WIX_INSTALL_RESULT
-)
+# Install WiX locally using dotnet. Reconfiguring reuses the tool already in the build directory:
+# `dotnet tool install` fails ("Version ... is not found in NuGet feeds") when the tool path
+# already holds the tool, so only install when it is missing or a different version.
+set(WIX_INSTALLED_VERSION "")
+if(EXISTS "${WIX_TOOL_PATH}/wix${CMAKE_EXECUTABLE_SUFFIX}")
+    execute_process(
+            COMMAND "${WIX_TOOL_PATH}/wix" --version
+            OUTPUT_VARIABLE WIX_INSTALLED_VERSION
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+    )
+    # wix reports the version with build metadata, e.g. 4.0.4+a8592982
+    string(REGEX REPLACE "\\+.*$" "" WIX_INSTALLED_VERSION "${WIX_INSTALLED_VERSION}")
+endif()
 
-if(NOT WIX_INSTALL_RESULT EQUAL 0)
-    message(FATAL_ERROR "Failed to install WiX tools locally.
-     WiX packaging may not work correctly, error: ${WIX_INSTALL_OUTPUT}")
+if(NOT WIX_INSTALLED_VERSION STREQUAL WIX_VERSION)
+    if(EXISTS "${WIX_TOOL_PATH}/wix${CMAKE_EXECUTABLE_SUFFIX}")
+        message(STATUS "Replacing WiX ${WIX_INSTALLED_VERSION} with ${WIX_VERSION}")
+        execute_process(
+                COMMAND ${DOTNET_EXECUTABLE} tool uninstall --tool-path ${WIX_TOOL_PATH} wix
+                OUTPUT_QUIET
+                ERROR_QUIET
+        )
+    endif()
+
+    execute_process(
+            COMMAND ${DOTNET_EXECUTABLE} tool install --tool-path ${WIX_TOOL_PATH} wix --version ${WIX_VERSION}
+            ERROR_VARIABLE WIX_INSTALL_OUTPUT
+            RESULT_VARIABLE WIX_INSTALL_RESULT
+    )
+
+    if(NOT WIX_INSTALL_RESULT EQUAL 0)
+        message(FATAL_ERROR "Failed to install WiX tools locally.
+         WiX packaging may not work correctly, error: ${WIX_INSTALL_OUTPUT}")
+    endif()
+else()
+    message(STATUS "Using WiX ${WIX_INSTALLED_VERSION} from ${WIX_TOOL_PATH}")
 endif()
 
 # Install WiX UI Extension
