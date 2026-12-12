@@ -315,6 +315,58 @@ namespace {
   }
 
   /**
+   * @brief A client that stays connected after its response without sending close_notify, as Moonlight's
+   * connection pool does, must not block the server's only io thread for the next request.
+   */
+  TEST_F(AppAssetTest, SilentTlsPeerDoesNotBlockTheNextRequest) {
+    const auto image = scratch / "cover.png";
+    ASSERT_TRUE((std::ofstream {image, std::ios::binary} << png));
+    configure_image(image);
+
+    // One io thread, as in production: with a blocking TLS shutdown it waits on the silent peer forever.
+    std::jthread server_thread {[this]() {
+      server->io_service->run();
+    }};
+
+    boost::asio::io_context silent_io;
+    boost::asio::ssl::context tls {boost::asio::ssl::context::tls_client};
+    tls.set_verify_mode(boost::asio::ssl::verify_none);
+    boost::asio::ssl::stream<tcp::socket> silent {silent_io, tls};
+    SimpleWeb::Client<SimpleWeb::HTTPS> client {std::format("127.0.0.1:{}", port), false};
+    client.io_service = std::make_shared<boost::asio::io_context>();
+    client.config.timeout_connect = 5;
+    client.config.timeout = 5;
+    auto stop_io = util::fail_guard([&]() {
+      client.stop();
+      boost::system::error_code ignored;
+      silent.lowest_layer().close(ignored);
+      server->io_service->stop();
+    });
+
+    silent.lowest_layer().connect({boost::asio::ip::address_v4::loopback(), port});
+    silent.handshake(boost::asio::ssl::stream_base::client);
+    const std::string request = "GET /appasset?appid=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    boost::asio::write(silent, boost::asio::buffer(request));
+    boost::asio::streambuf received;
+    boost::asio::read_until(silent, received, "\r\n\r\n");
+    // Stay connected and send nothing more, not even close_notify.
+
+    std::shared_ptr<SimpleWeb::Client<SimpleWeb::HTTPS>::Response> response;
+    SimpleWeb::error_code request_error;
+    client.request("GET", "/appasset?appid=1", {}, [&](auto result, const auto &ec) {
+      response = std::move(result);
+      request_error = ec;
+      client.io_service->stop();
+    });
+    client.io_service->run_for(6s);
+
+    ASSERT_TRUE(response) << "The next request timed out while the server waited on the silent peer";
+    ASSERT_FALSE(request_error) << request_error.message();
+    EXPECT_EQ(response->status_code, "200 OK");
+    EXPECT_EQ(response->content.string(), png);
+  }
+
+  /**
    * @brief Return a framed 500 when the fallback path names a directory.
    */
   TEST_F(AppAssetTest, RejectsNonRegularFallback) {

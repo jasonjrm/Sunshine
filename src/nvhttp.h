@@ -137,6 +137,9 @@ namespace nvhttp {
         SimpleWeb::HTTPS(io_context, ctx) {
     }
 
+    /**
+     * @brief Send the TLS close_notify without waiting for the peer's, so a silent client cannot stall the server.
+     */
     virtual ~SunshineHTTPS() {
       // Gracefully shutdown the TLS connection
       SimpleWeb::error_code ec;

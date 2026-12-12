@@ -31,14 +31,22 @@ extern "C" {
 #include "src/video.h"
 
 #ifdef _WIN32
+  // platform includes
+  #include <Windows.h>
+
   // standard includes
   #include <deque>
+  #include <functional>
   #include <map>
   #include <mutex>
   #include <optional>
 
   // local includes
   #include "src/platform/windows/vgamepad_input.h"
+
+namespace platf::tests {
+  void set_send_input_hook(std::function<void(const INPUT &)> hook);
+}  // namespace platf::tests
 #endif
 
 namespace {
@@ -1012,6 +1020,96 @@ TEST_F(InputVgamepadSessionTest, CreatesTheProfileTheClientReports) {
   std::lock_guard lock {driver().mutex};
   EXPECT_EQ(driver().controllers.at(static_cast<std::uint32_t>(ps)), lvg::profile::dualsense);
   EXPECT_EQ(driver().controllers.at(static_cast<std::uint32_t>(nintendo)), lvg::profile::switch_pro);
+}
+
+/**
+ * @brief A negotiated arrival creates one controller of the reported model, and clearing unused slots leaves it alone.
+ */
+TEST_F(InputVgamepadSessionTest, AllocatesOnlyTheNegotiatedController) {
+  config::input.gamepad = "auto";
+  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "negotiated-controller");
+  input::testing::set_input_task_sink([](auto) {
+  });
+
+  SS_CONTROLLER_ARRIVAL_PACKET arrival {};
+  arrival.header.size = util::endian::big<std::uint32_t>(sizeof(arrival) - sizeof(arrival.header.size));
+  arrival.header.magic = util::endian::little(SS_CONTROLLER_ARRIVAL_MAGIC);
+  arrival.type = 0x21;  // Xbox family, Xbox One model in the high nibble
+  std::vector<std::uint8_t> arrival_bytes(sizeof(arrival));
+  std::memcpy(arrival_bytes.data(), &arrival, sizeof(arrival));
+  input::passthrough(stream_input, std::move(arrival_bytes));
+  input::testing::process_queued_messages(stream_input);
+
+  const auto id = input::testing::gamepad_id(stream_input, 0);
+  ASSERT_GE(id, 0);
+  {
+    std::lock_guard lock {driver().mutex};
+    ASSERT_EQ(driver().controllers.size(), 1u);
+    EXPECT_EQ(driver().controllers.at(static_cast<std::uint32_t>(id)), lvg::profile::xbox_one);
+  }
+
+  NV_MULTI_CONTROLLER_PACKET inactive {};
+  inactive.header.size = util::endian::big<std::uint32_t>(sizeof(inactive) - sizeof(inactive.header.size));
+  inactive.header.magic = util::endian::little(MULTI_CONTROLLER_MAGIC_GEN5);
+  inactive.activeGamepadMask = util::endian::little<std::uint16_t>(1);
+  for (int slot = 1; slot < 4; ++slot) {
+    inactive.controllerNumber = util::endian::little<std::int16_t>(slot);
+    std::vector<std::uint8_t> inactive_bytes(sizeof(inactive));
+    std::memcpy(inactive_bytes.data(), &inactive, sizeof(inactive));
+    input::passthrough(stream_input, std::move(inactive_bytes));
+  }
+  input::testing::process_queued_messages(stream_input);
+
+  EXPECT_EQ(input::testing::gamepad_id(stream_input, 0), id);
+  std::lock_guard lock {driver().mutex};
+  EXPECT_EQ(driver().controllers.size(), 1u);
+}
+
+/**
+ * @brief The disconnect reset releases every held mouse button, including X2.
+ */
+TEST_F(InputVgamepadSessionTest, ReleasesEveryHeldMouseButtonOnDisconnect) {
+  std::vector<INPUT> sent;
+  platf::tests::set_send_input_hook([&sent](const INPUT &event) {
+    sent.push_back(event);
+  });
+  auto restore = util::fail_guard([] {
+    platf::tests::set_send_input_hook({});
+  });
+  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), "held-mouse-buttons");
+  ASSERT_NE(stream_input, nullptr);
+
+  struct expected_t {
+    std::uint8_t button;  ///< Moonlight button ID.
+    DWORD down;  ///< SendInput flags for the press.
+    DWORD up;  ///< SendInput flags for the release.
+    DWORD data;  ///< X button number, or zero.
+  };
+
+  const std::array<expected_t, 5> buttons {{
+    {BUTTON_LEFT, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0},
+    {BUTTON_MIDDLE, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0},
+    {BUTTON_RIGHT, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0},
+    {BUTTON_X1, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1},
+    {BUTTON_X2, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2},
+  }};
+
+  for (const auto &expected : buttons) {
+    SCOPED_TRACE(static_cast<int>(expected.button));
+    sent.clear();
+    input::testing::send_mouse_button_packet(stream_input, expected.button, false);
+    ASSERT_EQ(sent.size(), 1u);
+    EXPECT_EQ(sent.back().type, INPUT_MOUSE);
+    EXPECT_EQ(sent.back().mi.dwFlags, expected.down);
+    EXPECT_EQ(sent.back().mi.mouseData, expected.data);
+
+    // A disconnect must release the button even though the client never sent the release.
+    sent.clear();
+    input::testing::release_held_mouse_buttons();
+    ASSERT_EQ(sent.size(), 1u);
+    EXPECT_EQ(sent.back().mi.dwFlags, expected.up);
+    EXPECT_EQ(sent.back().mi.mouseData, expected.data);
+  }
 }
 
 TEST_F(InputVgamepadSessionTest, FinishesABusyCreationOnTheWorkerInsteadOfBlockingInput) {

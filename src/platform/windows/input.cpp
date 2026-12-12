@@ -19,6 +19,7 @@
 // standard includes
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -107,11 +108,40 @@ namespace platf {
     return result;
   }
 
+#ifdef SUNSHINE_TESTS
+  namespace tests {
+    /**
+     * @brief Hook that receives every input event instead of SendInput() while set.
+     *
+     * @return The hook; empty when events go to SendInput().
+     */
+    std::function<void(const INPUT &)> &send_input_hook() {
+      static std::function<void(const INPUT &)> hook;
+      return hook;
+    }
+
+    /**
+     * @brief Capture input events in tests instead of injecting them into the desktop.
+     *
+     * @param hook Receives each event; an empty function restores SendInput().
+     */
+    void set_send_input_hook(std::function<void(const INPUT &)> hook) {
+      send_input_hook() = std::move(hook);
+    }
+  }  // namespace tests
+#endif
+
   /**
    * @brief Calls SendInput() and switches input desktops if required.
    * @param i The `INPUT` struct to send.
    */
   void send_input(INPUT &i) {
+#ifdef SUNSHINE_TESTS
+    if (const auto &hook = tests::send_input_hook()) {
+      hook(i);
+      return;
+    }
+#endif
   retry:
     auto send = SendInput(1, &i, sizeof(INPUT));
     if (send != 1) {
