@@ -43,6 +43,7 @@
 #include "platform/permissions.h"
 #include "process.h"
 #include "rtsp.h"
+#include "stream.h"
 #include "utility.h"
 #include "uuid.h"
 
@@ -1141,6 +1142,87 @@ namespace confighttp {
   }
 
   /**
+   * @brief Get the list of active streaming sessions.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * @api_examples{/api/sessions| GET| null}
+   */
+  void getSessions(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    print_req(request);
+
+    auto sessions = stream::session::get_all_sessions();
+
+    nlohmann::json sessions_json = nlohmann::json::array();
+    auto now = std::chrono::steady_clock::now();
+
+    for (const auto &session : sessions) {
+      nlohmann::json session_json;
+      session_json["id"] = session.id;
+      session_json["client_name"] = session.client_name;
+      session_json["ip_address"] = session.ip_address;
+
+      // Calculate duration in seconds
+      auto duration = std::chrono::duration_cast<std::chrono::seconds>(now - session.start_time);
+      session_json["duration_seconds"] = duration.count();
+
+      sessions_json.push_back(session_json);
+    }
+
+    nlohmann::json output_tree;
+    output_tree["sessions"] = sessions_json;
+    output_tree["status"] = true;
+    send_response(response, output_tree);
+  }
+
+  /**
+   * @brief Disconnect an active streaming session.
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * @api_examples{/api/sessions/disconnect| POST| {"session_id":"1234"}}
+   */
+  void disconnectSession(resp_https_t response, req_https_t request) {
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    std::string client_id = get_client_id(request);
+    if (!validate_csrf_token(response, request, client_id)) {
+      return;
+    }
+
+    print_req(request);
+
+    std::stringstream ss;
+    ss << request->content.rdbuf();
+
+    try {
+      nlohmann::json output_tree;
+      const nlohmann::json input_tree = nlohmann::json::parse(ss);
+      const std::string session_id = input_tree.value("session_id", "");
+
+      if (session_id.empty()) {
+        bad_request(response, request, "Missing session_id");
+        return;
+      }
+
+      output_tree["status"] = stream::session::disconnect(session_id);
+      send_response(response, output_tree);
+    } catch (std::exception &e) {
+      BOOST_LOG(warning) << "DisconnectSession: "sv << e.what();
+      bad_request(response, request, e.what());
+    }
+  }
+
+  /**
    * @brief Get the configuration settings.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
@@ -1993,6 +2075,8 @@ namespace confighttp {
     server.resource["^/api/clients/unpair$"]["POST"] = unpair;
     server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
     server.resource["^/api/clients/update$"]["POST"] = updateClient;
+    server.resource["^/api/sessions$"]["GET"] = getSessions;
+    server.resource["^/api/sessions/disconnect$"]["POST"] = disconnectSession;
     server.resource["^/api/config$"]["GET"] = getConfig;
     server.resource["^/api/config$"]["POST"] = saveConfig;
     server.resource["^/api/configLocale$"]["GET"] = getLocale;
