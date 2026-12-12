@@ -736,6 +736,25 @@ namespace safe {
       return ptr_t {this};
     }
 
+    /**
+     * @brief Return a shared reference only if the protected object already exists.
+     *
+     * Unlike ref(), this never constructs the object, so observers can inspect it without starting it.
+     *
+     * @return Reference handle that keeps the existing object alive, or an empty handle when there is none.
+     */
+    [[nodiscard]] ptr_t ref_if_alive() {
+      std::lock_guard lg {_lock};
+
+      if (!_count) {
+        return ptr_t {nullptr};
+      }
+
+      ++_count;
+
+      return ptr_t {this};
+    }
+
   private:
     construct_f _construct;
     destruct_f _destruct;

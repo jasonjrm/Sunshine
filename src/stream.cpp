@@ -2608,14 +2608,8 @@ namespace stream {
     std::vector<session_info_t> get_all_sessions() {
       std::vector<session_info_t> result;
 
-      // Check if any app is running before trying to access broadcast context
-      // This avoids triggering broadcast initialization when there's no active stream
-      if (proc::proc.running() == 0) {
-        return result;
-      }
-
-      // Access the broadcast context to get sessions
-      auto ref = broadcast.ref();
+      // Only look at an existing broadcast: ref() would start one (bind ports, start threads) just to list it.
+      auto ref = broadcast.ref_if_alive();
       if (!ref) {
         return result;
       }
@@ -2657,12 +2651,6 @@ namespace stream {
      * @return true if the session was found and disconnected, false otherwise.
      */
     bool disconnect(const std::string &session_id) {
-      // Check if any app is running before trying to access broadcast context
-      if (proc::proc.running() == 0) {
-        BOOST_LOG(warning) << "No active streaming session to disconnect";
-        return false;
-      }
-
       // Convert session_id to launch_session_id
       uint32_t launch_id;
       try {
@@ -2672,9 +2660,10 @@ namespace stream {
         return false;
       }
 
-      // Access the broadcast context to find and stop the session
-      auto ref = broadcast.ref();
+      // Only look at an existing broadcast: ref() would start one just to search it.
+      auto ref = broadcast.ref_if_alive();
       if (!ref) {
+        BOOST_LOG(warning) << "No active streaming session to disconnect";
         return false;
       }
 
