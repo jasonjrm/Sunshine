@@ -21,6 +21,9 @@
 >   request is the cover-art search, and it runs only when you search in the Applications page.
 > - A few open upstream pull requests are carried as `carry upstream PR #N` merge commits and dropped once upstream
 >   merges them.
+> - FFmpeg comes from [jasonjrm/build-deps](https://github.com/jasonjrm/build-deps) (branch `vgamepad`): upstream's
+>   build-deps release plus a patch so an AMD GPU reset (TDR) rebuilds the encoder instead of hanging or crashing
+>   Sunshine.
 > - Branch: `vgamepad`. Linux and macOS builds are not supported by this fork.
 >
 > libvirtualgamepad is © Chase Payne, MIT License (`third-party/libvirtualgamepad/LICENSE`). Sunshine is GPLv3.

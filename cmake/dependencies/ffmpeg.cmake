@@ -18,11 +18,18 @@ if(NOT DEFINED FFMPEG_PREPARED_BINARIES)
     # Determine download location
     set(FFMPEG_DOWNLOAD_DIR "${CMAKE_BINARY_DIR}/_deps")
 
-    # Use the release pinned alongside the build-deps-owned codec headers.
-    set(FFMPEG_GITHUB_REPO "LizardByte/build-deps")
-    set(FFMPEG_RELEASE_URL "https://github.com/${FFMPEG_GITHUB_REPO}/releases/download/${BUILD_DEPS_TAG}")
-    set(FFMPEG_VERSION_DIR "${FFMPEG_DOWNLOAD_DIR}/ffmpeg-${BUILD_DEPS_TAG}")
-    message(STATUS "Using FFmpeg from build-deps tag: ${BUILD_DEPS_TAG}")
+    # This fork links FFmpeg from its build-deps fork: the release pinned alongside the build-deps-owned
+    # codec headers plus a patch that survives an AMF device loss (GPU reset). When BUILD_DEPS_TAG moves,
+    # the download fails until the build-deps fork is rebased and released under the new tag.
+    set(FFMPEG_GITHUB_REPO "jasonjrm/build-deps" CACHE STRING
+            "GitHub repository whose releases provide the FFmpeg binaries")
+    # Derived on every configure (not cached), so it follows BUILD_DEPS_TAG; pass -DFFMPEG_RELEASE_TAG to override.
+    if(NOT DEFINED FFMPEG_RELEASE_TAG)
+        set(FFMPEG_RELEASE_TAG "${BUILD_DEPS_TAG}-vgamepad.1")
+    endif()
+    set(FFMPEG_RELEASE_URL "https://github.com/${FFMPEG_GITHUB_REPO}/releases/download/${FFMPEG_RELEASE_TAG}")
+    set(FFMPEG_VERSION_DIR "${FFMPEG_DOWNLOAD_DIR}/ffmpeg-${FFMPEG_RELEASE_TAG}")
+    message(STATUS "Using FFmpeg from ${FFMPEG_GITHUB_REPO} release ${FFMPEG_RELEASE_TAG}")
 
     # Set the archive filename based on architecture.
     # Sunshine only encodes, so it links the encoder-only package by default.
