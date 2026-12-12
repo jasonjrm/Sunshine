@@ -8,6 +8,7 @@
 
 // standard includes
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -31,6 +32,7 @@ namespace stream {
   std::optional<std::pair<std::uint16_t, std::string_view>> parse_control_packet(const ENetPacket &packet);
   bool test_receive_ping_endpoints(bool session_id_pings);
   std::unique_ptr<bitrate::bitrate_controller_t> make_bitrate_controller(int negotiated_kbps);
+  std::optional<std::pair<std::uint32_t, std::uint32_t>> test_accepted_peer_timeout();
 
   namespace fec {
     /**
@@ -79,6 +81,38 @@ TEST(StreamPingTests, KeepsLegacyAudioAndVideoSenderEndpointsSeparate) {
 TEST(StreamPingTests, KeepsSessionIdAudioAndVideoSenderEndpointsSeparate) {
   for (int attempt = 0; attempt < 20; ++attempt) {
     ASSERT_TRUE(stream::test_receive_ping_endpoints(true)) << "Attempt " << attempt;
+  }
+}
+
+/**
+ * @brief The accepted control peer's ENet retry window is extended to ping_timeout but never shortened below
+ * ENet's default minimum and maximum.
+ */
+TEST(StreamControlTests, ConfiguresPeerTimeoutOnConnect) {
+  using namespace std::chrono_literals;
+  const auto original = config::stream.ping_timeout;
+  auto restore = util::fail_guard([original] {
+    config::stream.ping_timeout = original;
+  });
+
+  struct expected_t {
+    std::chrono::milliseconds ping_timeout;
+    std::uint32_t minimum;
+    std::uint32_t maximum;
+  };
+
+  for (const auto &[ping_timeout, minimum, maximum] : {
+         expected_t {1000ms, 5000, 30000},
+         expected_t {10000ms, 10000, 30000},
+         expected_t {45000ms, 45000, 45000},
+       }) {
+    SCOPED_TRACE(ping_timeout.count());
+    config::stream.ping_timeout = ping_timeout;
+    const auto timeout = stream::test_accepted_peer_timeout();
+    config::stream.ping_timeout = original;
+    ASSERT_TRUE(timeout.has_value());
+    EXPECT_EQ(timeout->first, minimum);
+    EXPECT_EQ(timeout->second, maximum);
   }
 }
 
